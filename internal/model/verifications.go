@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/corylanou/litestream-soak/internal/reporting"
@@ -138,6 +139,7 @@ func (d *DB) ListVerificationStatsSince(source string, since time.Time) ([]Verif
 }
 
 func (d *DB) RecordVerification(v *Verification) error {
+	v.Status = strings.ToLower(strings.TrimSpace(v.Status))
 	runJSON, err := json.Marshal(v.Run)
 	if err != nil {
 		return err
@@ -232,7 +234,7 @@ func (d *DB) GetLatestFailedVerification(workerID string) (*Verification, error)
 	row := d.queryRow(`
 		SELECT id, worker_id, started_at, completed_at, status, check_type, source_checksum, restored_checksum, passed, duration_ms, error_message, failure_classification_json, run_identity_json, attributed
 		FROM verifications
-		WHERE worker_id = ? AND (passed = 0 OR lower(trim(status)) = 'failed') AND lower(trim(status)) NOT IN ('aborted', 'pending')
+		WHERE worker_id = ? AND (passed = 0 OR status = 'failed') AND status NOT IN ('aborted', 'pending')
 		ORDER BY started_at DESC
 		LIMIT 1`,
 		workerID,
@@ -278,7 +280,7 @@ func (d *DB) ListRecentFailedVerifications(limit int) ([]Verification, error) {
 	rows, err := d.query(`
 		SELECT id, worker_id, started_at, completed_at, status, check_type, source_checksum, restored_checksum, passed, duration_ms, error_message, failure_classification_json, run_identity_json, attributed
 		FROM verifications
-		WHERE (passed = 0 OR lower(trim(status)) = 'failed') AND lower(trim(status)) NOT IN ('aborted', 'pending')
+		WHERE (passed = 0 OR status = 'failed') AND status NOT IN ('aborted', 'pending')
 		ORDER BY started_at DESC
 		LIMIT ?`,
 		limit,

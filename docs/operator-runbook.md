@@ -607,7 +607,7 @@ curl -X POST -sS -u "$SOAK_BASIC_AUTH_USERNAME:$SOAK_BASIC_AUTH_PASSWORD" \
   "https://litestream-soak-ctl.fly.dev/api/admin/workers/worker-rc-a25ac011-gate-large-db/evidence-hold/release" | jq .
 ```
 
-Release alone only clears the hold. If no teardown reached the worker while it was held, it keeps its previous status and the normal cleanup paths apply again on their next pass (worker expiry, PR max age, PR retirement, source teardown). If a teardown already ran while it was held, the worker is `stopped`: a closed gate is not revisited by any loop, the expiry and max-age loops ignore stopped workers, and a repeated `teardown-source` skips it as already stopped. In that case add `destroy=true` to release the hold and destroy the machine, volume, and replica prefix in the same synchronous request:
+Release alone only clears the hold. If no teardown reached the worker while it was held, it keeps its previous status and the normal cleanup paths apply again on their next pass (worker expiry, PR max age, PR retirement, source teardown). If a teardown already ran while it was held, the worker is `stopped` with live Fly resources (`resources_destroyed_at` unset): a closed gate is not revisited by any loop, and the expiry and max-age loops ignore stopped workers, while PR retirement and a repeated `teardown-source` will revisit stopped rows whose resources are not yet marked destroyed. To release the hold and destroy the machine, volume, and replica prefix immediately in the same synchronous request, add `destroy=true`:
 
 ```bash
 curl -X POST -sS -u "$SOAK_BASIC_AUTH_USERNAME:$SOAK_BASIC_AUTH_PASSWORD" \

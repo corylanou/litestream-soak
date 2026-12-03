@@ -838,6 +838,7 @@ func (m *Manager) recreateDormantWorkerForProbeLocked(ctx context.Context, worke
 			return fmt.Errorf("destroy stale dormant volume %s: %w", worker.FlyVolumeID, err)
 		}
 	}
+	m.clearOldWorkerReplicaPrefix(ctx, worker)
 
 	message := fmt.Sprintf("Recreating dormant worker with a fresh volume: %v", resumeErr)
 	if err := m.db.RecordEvent(worker.ID, "worker_probe_recreate", message, request.ImageRef); err != nil {

@@ -1094,7 +1094,7 @@ func (m *Manager) archiveAndDestroySourceWorkers(ctx context.Context, source, ar
 			PreviousStatus: worker.Status,
 			Status:         worker.Status,
 		}
-		if worker.Status == model.WorkerStopped && !destroyStopped {
+		if worker.Status == model.WorkerStopped && !destroyStopped && worker.ResourcesDestroyed() {
 			outcome.Outcome = sourceTeardownOutcomeAlreadyStopped
 			result.AlreadyStoppedWorkers++
 			result.Workers = append(result.Workers, outcome)

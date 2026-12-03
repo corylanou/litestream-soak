@@ -10,7 +10,7 @@ import (
 	"github.com/corylanou/litestream-soak/internal/reporting"
 )
 
-const workerColumns = "id, app_name, region, fly_machine_id, fly_volume_id, name, status, source, git_sha, litestream_sha, pr_number, profile_name, profile_config, expires_at, created_at, updated_at, last_heartbeat_at, error_message, last_runtime_json, last_runtime_at, dormant_at, dormant_reason, dormant_signature, resume_trigger, last_probe_at, evidence_hold_at, evidence_hold_reason"
+const workerColumns = "id, app_name, region, fly_machine_id, fly_volume_id, name, status, source, git_sha, litestream_sha, pr_number, profile_name, profile_config, expires_at, created_at, updated_at, last_heartbeat_at, error_message, last_runtime_json, last_runtime_at, dormant_at, dormant_reason, dormant_signature, resume_trigger, last_probe_at, evidence_hold_at, evidence_hold_reason, resources_destroyed_at"
 
 type workerScanner interface {
 	Scan(dest ...any) error
@@ -18,7 +18,7 @@ type workerScanner interface {
 
 func scanWorker(scanner workerScanner, w *Worker) error {
 	var appName, region, machineID, volumeID, errorMessage, lastRuntimeJSON, dormantReason, dormantSignature, resumeTrigger, litestreamSHA, evidenceHoldReason sql.NullString
-	var expiresAt, heartbeat, lastRuntimeAt, dormantAt, lastProbeAt, evidenceHoldAt sql.NullTime
+	var expiresAt, heartbeat, lastRuntimeAt, dormantAt, lastProbeAt, evidenceHoldAt, resourcesDestroyedAt sql.NullTime
 	var prNumber sql.NullInt64
 
 	if err := scanner.Scan(
@@ -49,6 +49,7 @@ func scanWorker(scanner workerScanner, w *Worker) error {
 		&lastProbeAt,
 		&evidenceHoldAt,
 		&evidenceHoldReason,
+		&resourcesDestroyedAt,
 	); err != nil {
 		return err
 	}
@@ -106,6 +107,9 @@ func scanWorker(scanner workerScanner, w *Worker) error {
 	}
 	if evidenceHoldReason.Valid {
 		w.EvidenceHoldReason = evidenceHoldReason.String
+	}
+	if resourcesDestroyedAt.Valid {
+		w.ResourcesDestroyedAt = &resourcesDestroyedAt.Time
 	}
 
 	return nil
@@ -167,6 +171,7 @@ func (d *DB) CreateWorker(w *Worker) error {
 			dormant_signature = '',
 			resume_trigger = '',
 			last_probe_at = NULL,
+			resources_destroyed_at = NULL,
 			updated_at = datetime('now')`,
 		w.ID, w.AppName, w.Region, nullIntString(w.FlyMachineID), nullIntString(w.FlyVolumeID), w.Name, w.Status, w.Source, w.GitSHA, w.LitestreamSHA, w.PRNumber, w.ProfileName, w.ProfileConfig, utcTimePtr(w.ExpiresAt),
 	)
@@ -182,9 +187,20 @@ func (d *DB) UpdateWorkerStatus(id string, status WorkerStatus, errMsg string) e
 	return err
 }
 
+// MarkWorkerDestroyed records that a worker's Fly machine, volume, and replica
+// prefix have been destroyed while preserving the Fly resource IDs for forensics.
+func (d *DB) MarkWorkerDestroyed(id string) error {
+	_, err := d.exec(`
+		UPDATE workers SET status = ?, error_message = '', resources_destroyed_at = datetime('now'), updated_at = datetime('now')
+		WHERE id = ?`,
+		WorkerStopped, id,
+	)
+	return err
+}
+
 func (d *DB) UpdateWorkerMachine(id, machineID, volumeID string) error {
 	_, err := d.exec(`
-		UPDATE workers SET fly_machine_id = ?, fly_volume_id = ?, updated_at = datetime('now')
+		UPDATE workers SET fly_machine_id = ?, fly_volume_id = ?, resources_destroyed_at = NULL, updated_at = datetime('now')
 		WHERE id = ?`,
 		nullIntString(machineID), nullIntString(volumeID), id,
 	)
@@ -486,11 +502,26 @@ func (d *DB) ListDormancyWorkers() ([]Worker, error) {
 }
 
 func (d *DB) ListActiveWorkerSources() ([]string, error) {
-	rows, err := d.query(`
+	return d.listWorkerSources(`
 		SELECT DISTINCT source
 		FROM workers
 		WHERE status NOT IN ('stopped', 'failed')
 		ORDER BY source`)
+}
+
+// ListWorkerSourcesWithLiveResources returns sources that have active workers
+// or stopped workers still referencing live Fly machine/volume resources.
+func (d *DB) ListWorkerSourcesWithLiveResources() ([]string, error) {
+	return d.listWorkerSources(`
+		SELECT DISTINCT source
+		FROM workers
+		WHERE status NOT IN ('stopped', 'failed')
+		   OR (status IN ('stopped', 'failed') AND resources_destroyed_at IS NULL AND (COALESCE(TRIM(fly_machine_id), '') != '' OR COALESCE(TRIM(fly_volume_id), '') != ''))
+		ORDER BY source`)
+}
+
+func (d *DB) listWorkerSources(query string) ([]string, error) {
+	rows, err := d.query(query)
 	if err != nil {
 		return nil, err
 	}

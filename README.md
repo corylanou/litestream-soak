@@ -283,9 +283,17 @@ worker volume exists, or Fly definitively rejects the fork (a 4xx response other
 than 408 or 429), it creates a fresh encrypted Fly volume under the same
 provisioning attempt and records the reason. A fork whose outcome is unknown
 (timeout, network error, or 5xx) leaves the attempt retained for
-reconciliation instead of issuing another create request. Successful PR runs can be archived and torn down
-automatically by success teardown. PR fleets can also be stopped or destroyed by
-the max-age policy when that policy is enabled.
+reconciliation instead of issuing another create request. Successful PR runs are archived and torn down
+automatically by success teardown. PR fleets are also destroyed after 48 hours by
+the max-age policy (`SOAK_PR_MAX_AGE_ENABLED=true`, `SOAK_PR_MAX_AGE_ACTION=destroy`,
+including dormant workers; place an evidence hold to retain a failing PR worker past
+48 hours, as `soak:keep-alive` only applies to PR close/merge retirement). Set an
+optional `GITHUB_TOKEN` secret on `litestream-soak-ctl` to give the upstream PR
+state poller authenticated GitHub API limits. Control metrics also expose
+`soak_control_evidence_hold_count`, `soak_control_evidence_hold_oldest_age_seconds`,
+and `soak_control_pending_replica_cleanups` (backed by the `pending_replica_cleanups`
+retry queue for failed S3 prefix clears, emitting `replica_prefix_clear_retry_scheduled`
+events).
 
 ## Verification And Release Quality
 

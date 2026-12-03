@@ -47,6 +47,7 @@ var (
 
 type PRStatePollerConfig struct {
 	APIBaseURL                   string
+	GitHubToken                  string
 	Client                       *http.Client
 	RepositoryAllowlist          []string
 	KeepAliveLabel               string
@@ -58,6 +59,7 @@ type PRStatePollerConfig struct {
 
 type PRStatePoller struct {
 	apiBaseURL                   string
+	githubToken                  string
 	client                       *http.Client
 	manager                      *Manager
 	repositories                 []string
@@ -118,6 +120,7 @@ func NewPRStatePoller(config PRStatePollerConfig, manager *Manager) *PRStatePoll
 	}
 	return &PRStatePoller{
 		apiBaseURL:                   apiBaseURL,
+		githubToken:                  strings.TrimSpace(config.GitHubToken),
 		client:                       client,
 		manager:                      manager,
 		repositories:                 normalizedRepositoryAllowlist(config.RepositoryAllowlist),
@@ -155,7 +158,7 @@ func (p *PRStatePoller) pollOnce(ctx context.Context) {
 		return
 	}
 
-	sources, err := p.manager.db.ListActiveWorkerSources()
+	sources, err := p.manager.db.ListWorkerSourcesWithLiveResources()
 	if err != nil {
 		slog.Error("Failed to list active worker sources for upstream PR polling", "error", err)
 		return
@@ -242,6 +245,9 @@ func (p *PRStatePoller) fetchPullRequestState(ctx context.Context, repository st
 	req.Header.Set("Cache-Control", "no-cache")
 	req.Header.Set("User-Agent", "litestream-soak/pr-state-poller")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if p.githubToken != "" {
+		req.Header.Set("Authorization", "Bearer "+p.githubToken)
+	}
 
 	resp, err := p.client.Do(req)
 	if err != nil {
@@ -255,6 +261,9 @@ func (p *PRStatePoller) fetchPullRequestState(ctx context.Context, repository st
 
 	if resp.Request == nil || resp.Request.URL == nil || resp.Request.URL.String() != req.URL.String() {
 		return githubPullRequestState{}, errors.New("github pull request response URL does not match request URL")
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return githubPullRequestState{}, fmt.Errorf("%w: status %d (check GITHUB_TOKEN)", errGitHubRateLimited, resp.StatusCode)
 	}
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
 		return githubPullRequestState{}, fmt.Errorf("%w: status %d", errGitHubRateLimited, resp.StatusCode)

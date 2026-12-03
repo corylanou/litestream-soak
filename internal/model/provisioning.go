@@ -87,7 +87,7 @@ func (d *DB) CompleteProvisioning(a ProvisioningAttempt, events []Event) error {
 	if n != 1 {
 		return fmt.Errorf("provisioning completion lost its state claim")
 	}
-	result, err = tx.Exec(`UPDATE workers SET fly_machine_id=?,fly_volume_id=?,status='starting',error_message='',updated_at=datetime('now') WHERE id=? AND git_sha=? AND litestream_sha=? AND status IN ('pending','running','starting','probing')`, a.MachineID, a.VolumeID, a.WorkerID, a.GitSHA, a.LitestreamSHA)
+	result, err = tx.Exec(`UPDATE workers SET fly_machine_id=?,fly_volume_id=?,resources_destroyed_at=NULL,status='starting',error_message='',updated_at=datetime('now') WHERE id=? AND git_sha=? AND litestream_sha=? AND status IN ('pending','running','starting','probing')`, a.MachineID, a.VolumeID, a.WorkerID, a.GitSHA, a.LitestreamSHA)
 	if err != nil {
 		return err
 	}
@@ -134,7 +134,7 @@ func (d *DB) AbandonProvisioning(a ProvisioningAttempt, event Event) error {
 func (d *DB) BindProvisioningMachine(a ProvisioningAttempt) error {
 	unlock := d.LockWorkerReports(a.WorkerID)
 	defer unlock()
-	result, err := d.exec(`UPDATE workers SET fly_machine_id=?,fly_volume_id=?,updated_at=datetime('now') WHERE id=? AND git_sha=? AND litestream_sha=? AND status IN ('pending','running','starting','probing') AND EXISTS (SELECT 1 FROM worker_provisioning WHERE id=? AND worker_id=workers.id AND phase='machine_ready' AND machine_id=? AND volume_id=?)`, a.MachineID, a.VolumeID, a.WorkerID, a.GitSHA, a.LitestreamSHA, a.ID, a.MachineID, a.VolumeID)
+	result, err := d.exec(`UPDATE workers SET fly_machine_id=?,fly_volume_id=?,resources_destroyed_at=NULL,updated_at=datetime('now') WHERE id=? AND git_sha=? AND litestream_sha=? AND status IN ('pending','running','starting','probing') AND EXISTS (SELECT 1 FROM worker_provisioning WHERE id=? AND worker_id=workers.id AND phase='machine_ready' AND machine_id=? AND volume_id=?)`, a.MachineID, a.VolumeID, a.WorkerID, a.GitSHA, a.LitestreamSHA, a.ID, a.MachineID, a.VolumeID)
 	if err != nil {
 		return err
 	}
@@ -170,4 +170,18 @@ func (d *DB) ExpectProvisioningRun(a ProvisioningAttempt, identity reporting.Wor
 		return fmt.Errorf("provisioning identity lost its state claim")
 	}
 	return nil
+}
+
+// HasActiveProvisioningForVolume reports whether an unresolved provisioning
+// attempt currently claims volumeID or volumeName.
+func (d *DB) HasActiveProvisioningForVolume(volumeID, volumeName string) (bool, error) {
+	var count int
+	err := d.queryRow(
+		`SELECT COUNT(1) FROM worker_provisioning WHERE phase NOT IN ('complete','abandoned') AND ((? != '' AND volume_id = ?) OR (? != '' AND volume_name = ?))`,
+		volumeID, volumeID, volumeName, volumeName,
+	).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }

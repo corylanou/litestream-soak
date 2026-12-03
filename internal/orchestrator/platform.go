@@ -120,38 +120,60 @@ func (m *Manager) syncAppPlatformLogs(ctx context.Context, appName string, worke
 	return nil
 }
 
+const defaultPlatformLogFetchTimeout = 50 * time.Second
+
 func (m *Manager) fetchAppPlatformLogs(ctx context.Context, appName string) ([]platformLogLine, error) {
 	if strings.TrimSpace(m.platformLogToken) == "" {
 		return nil, fmt.Errorf("platform log token is not configured")
 	}
 
-	cmd := exec.CommandContext(ctx, "flyctl", "logs", "-a", appName, "--json", "--no-tail")
+	fetchCtx, cancel := context.WithTimeout(ctx, defaultPlatformLogFetchTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(fetchCtx, "flyctl", "logs", "-a", appName, "--json", "--no-tail")
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Env = append(os.Environ(), "FLY_API_TOKEN="+m.platformLogToken)
 
-	var stdout bytes.Buffer
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("open fly logs stdout: %w", err)
+	}
 	var stderr bytes.Buffer
-	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	if err := cmd.Run(); err != nil {
-		message := strings.TrimSpace(stderr.String())
-		if message == "" {
-			message = err.Error()
-		}
-		return nil, fmt.Errorf("run fly logs: %s", message)
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start fly logs: %w", err)
 	}
 
-	decoder := json.NewDecoder(bytes.NewReader(stdout.Bytes()))
+	decoder := json.NewDecoder(stdout)
 	logs := make([]platformLogLine, 0)
+	var decodeErr error
 	for {
 		var entry platformLogLine
 		if err := decoder.Decode(&entry); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(err.Error(), "unexpected end of JSON input") {
 				break
 			}
-			return nil, fmt.Errorf("decode fly log line: %w", err)
+			decodeErr = fmt.Errorf("decode fly log line: %w", err)
+			_, _ = io.Copy(io.Discard, stdout)
+			break
 		}
 		logs = append(logs, entry)
+	}
+
+	waitErr := cmd.Wait()
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+	if waitErr != nil {
+		if errors.Is(fetchCtx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Errorf("run fly logs: timed out after %s", defaultPlatformLogFetchTimeout)
+		}
+		message := strings.TrimSpace(stderr.String())
+		if message == "" {
+			message = waitErr.Error()
+		}
+		return nil, fmt.Errorf("run fly logs: %s", message)
 	}
 
 	return logs, nil

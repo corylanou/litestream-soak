@@ -5,7 +5,10 @@ binary=${2:?absolute output binary required}
 [[ "$binary" = /* ]] || exit 2
 source_sha=0284ecf29deec3209991ef9bb23ecb97765c7fc8
 version=0.4.114-soak.2
-git clone https://github.com/superfly/flyctl.git "$source_dir"
+mkdir -p "$source_dir"
+git -C "$source_dir" init -q
+git -C "$source_dir" remote add origin https://github.com/superfly/flyctl.git
+git -C "$source_dir" fetch --depth=1 origin "$source_sha"
 git -C "$source_dir" checkout --detach "$source_sha"
 test "$(git -C "$source_dir" rev-parse HEAD)" = "$source_sha"
 cd "$source_dir"

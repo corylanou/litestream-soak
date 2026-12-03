@@ -12,7 +12,9 @@ RUN git clone https://github.com/benbjohnson/litestream.git . && \
     git fetch origin "${LITESTREAM_SHA}" && \
     git checkout --detach "${LITESTREAM_SHA}" && \
     git rev-parse HEAD >/tmp/litestream.sha
-RUN go build \
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/go/pkg/mod \
+    go build \
     -ldflags "-s -w -X 'main.Version=${LITESTREAM_SHA}'" \
     -tags osusergo,netgo,sqlite_omit_load_extension \
     -o /usr/local/bin/litestream ./cmd/litestream
@@ -20,7 +22,9 @@ RUN go version -m /usr/local/bin/litestream >/tmp/litestream.buildinfo && cat /t
 # The SQLite loadable VFS extension from the same checkout, built the way the
 # upstream Dockerfile and Makefile build it: a cgo c-archive linked into a
 # shared object with the vendored sqlite3ext.h entry point.
-RUN CGO_ENABLED=1 go build \
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/go/pkg/mod \
+    CGO_ENABLED=1 go build \
     -tags vfs,SQLITE3VFS_LOADABLE_EXT \
     -buildmode=c-archive \
     -o /tmp/litestream-vfs.a ./cmd/litestream-vfs && \
@@ -37,7 +41,9 @@ FROM golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c
 ENV GOTOOLCHAIN=local
 ARG LITESTREAM_BASE_SHA
 WORKDIR /src/litestream-base
-RUN mkdir -p /out && \
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/go/pkg/mod \
+    mkdir -p /out && \
     if [ -n "${LITESTREAM_BASE_SHA}" ]; then \
       git clone https://github.com/benbjohnson/litestream.git . && \
       git fetch origin "${LITESTREAM_BASE_SHA}" && \
@@ -57,7 +63,9 @@ WORKDIR /src/litestream
 RUN git clone https://github.com/benbjohnson/litestream.git . && \
     git checkout --detach "${WORKLOAD_SHA}" && \
     test "$(git rev-parse HEAD)" = "${WORKLOAD_SHA}"
-RUN CGO_CFLAGS="-DSQLITE_DEFAULT_WAL_AUTOCHECKPOINT=0" go build \
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/go/pkg/mod \
+    CGO_CFLAGS="-DSQLITE_DEFAULT_WAL_AUTOCHECKPOINT=0" go build \
     -ldflags "-s -w -X 'main.Version=${WORKLOAD_SHA}'" \
     -o /usr/local/bin/litestream-test ./cmd/litestream-test
 RUN go version -m /usr/local/bin/litestream-test >/tmp/litestream-test.buildinfo && cat /tmp/litestream-test.buildinfo
@@ -66,7 +74,9 @@ RUN go version -m /usr/local/bin/litestream-test >/tmp/litestream-test.buildinfo
 # before Litestream exists, so it uses this second build of the same pinned
 # source with SQLite's default autocheckpoint, which bounds the WAL inside
 # populate's own connection with no second writer.
-RUN go build \
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/go/pkg/mod \
+    go build \
     -ldflags "-s -w -X 'main.Version=${WORKLOAD_SHA}'" \
     -o /usr/local/bin/litestream-test-populate ./cmd/litestream-test
 RUN go version -m /usr/local/bin/litestream-test-populate >/tmp/litestream-test-populate.buildinfo && cat /tmp/litestream-test-populate.buildinfo
@@ -77,9 +87,12 @@ ENV GOTOOLCHAIN=local
 RUN go version
 WORKDIR /src/soak
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
 COPY . .
-RUN go build -ldflags "-s -w" -o /usr/local/bin/soakworker ./cmd/soakworker
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/go/pkg/mod \
+    go build -ldflags "-s -w" -o /usr/local/bin/soakworker ./cmd/soakworker
 RUN go version -m /usr/local/bin/soakworker >/tmp/soakworker.buildinfo && cat /tmp/soakworker.buildinfo
 
 # Stage 3: Runtime image
