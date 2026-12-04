@@ -3,12 +3,25 @@ description: Build the explicitly patched operational tool from pinned source
 runs:
   using: composite
   steps:
+    - name: Restore cached flyctl
+      id: flyctl-cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/soak-flyctl
+        key: ${{ runner.os }}-flyctl-go1.26.11-${{ hashFiles('scripts/build-flyctl.sh') }}
     - uses: actions/setup-go@v6
+      if: steps.flyctl-cache.outputs.cache-hit != 'true'
       with:
         go-version: 1.26.11
         cache: false
     - shell: bash
       run: |
-        tool_dir=$(mktemp -d)
-        timeout 900 env GOTOOLCHAIN=go1.26.11 bash "$GITHUB_ACTION_PATH/../../../scripts/build-flyctl.sh" "$tool_dir/source" "$tool_dir/flyctl"
-        echo "$tool_dir" >> "$GITHUB_PATH"
+        cache_dir="$HOME/.cache/soak-flyctl"
+        mkdir -p "$cache_dir"
+        if [ ! -x "$cache_dir/flyctl" ]; then
+          source_dir=$(mktemp -d)
+          timeout 900 env GOTOOLCHAIN=go1.26.11 bash "$GITHUB_ACTION_PATH/../../../scripts/build-flyctl.sh" "$source_dir/source" "$cache_dir/flyctl"
+          rm -rf "$source_dir"
+        fi
+        "$cache_dir/flyctl" version
+        echo "$cache_dir" >> "$GITHUB_PATH"

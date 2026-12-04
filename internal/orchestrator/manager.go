@@ -447,7 +447,101 @@ func (m *Manager) clearOldWorkerReplicaPrefix(ctx context.Context, w model.Worke
 		return
 	}
 	if err := m.clearWorkerReplicaPrefix(ctx, w); err != nil {
-		slog.Warn("Failed to clear old worker replica prefix during update", "worker_id", w.ID, "error", err)
+		slog.Warn("Failed to clear old worker replica prefix during update; enqueuing retry", "worker_id", w.ID, "volume_id", w.FlyVolumeID, "error", err)
+		if m.db != nil {
+			if qErr := m.db.UpsertPendingReplicaCleanup(model.PendingReplicaCleanup{
+				WorkerID:      w.ID,
+				WorkerName:    w.Name,
+				VolumeID:      w.FlyVolumeID,
+				ProfileConfig: w.ProfileConfig,
+				Attempts:      1,
+				LastError:     err.Error(),
+				NextRetryAt:   time.Now().UTC().Add(10 * time.Minute),
+			}); qErr != nil {
+				slog.Warn("Failed to persist pending replica cleanup retry", "worker_id", w.ID, "volume_id", w.FlyVolumeID, "error", qErr)
+			}
+			_ = m.db.RecordEvent(w.ID, "replica_prefix_clear_retry_scheduled", fmt.Sprintf("Scheduled retry to clear replica prefix for %s (volume %s)", w.Name, w.FlyVolumeID), err.Error())
+		}
+	}
+}
+
+func replicaCleanupRetryBackoff(attempts int) time.Duration {
+	if attempts < 1 {
+		attempts = 1
+	}
+	backoff := 10 * time.Minute
+	for i := 1; i < attempts && backoff < 24*time.Hour; i++ {
+		backoff *= 2
+	}
+	if backoff > 24*time.Hour {
+		backoff = 24 * time.Hour
+	}
+	return backoff
+}
+
+func (m *Manager) RunPendingReplicaCleanupLoop(ctx context.Context, interval time.Duration) {
+	if interval <= 0 || m.db == nil {
+		return
+	}
+	m.drainPendingReplicaCleanups(ctx)
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.drainPendingReplicaCleanups(ctx)
+		}
+	}
+}
+
+func (m *Manager) drainPendingReplicaCleanups(ctx context.Context) {
+	if m.db == nil {
+		return
+	}
+	now := time.Now().UTC()
+	due, err := m.db.ListDuePendingReplicaCleanups(now, 10)
+	if err != nil {
+		slog.Warn("Failed to list due pending replica cleanups", "error", err)
+		return
+	}
+	for _, entry := range due {
+		if ctx.Err() != nil {
+			return
+		}
+		worker := model.Worker{
+			ID:            entry.WorkerID,
+			Name:          entry.WorkerName,
+			FlyVolumeID:   entry.VolumeID,
+			ProfileConfig: entry.ProfileConfig,
+		}
+		if err := m.clearWorkerReplicaPrefix(ctx, worker); err != nil {
+			nextAttempts := entry.Attempts + 1
+			nextRetry := time.Now().UTC().Add(replicaCleanupRetryBackoff(nextAttempts))
+			slog.Warn("Pending replica cleanup retry failed", "worker_name", entry.WorkerName, "volume_id", entry.VolumeID, "attempts", nextAttempts, "next_retry_at", nextRetry, "error", err)
+			if qErr := m.db.UpsertPendingReplicaCleanup(model.PendingReplicaCleanup{
+				WorkerID:      entry.WorkerID,
+				WorkerName:    entry.WorkerName,
+				VolumeID:      entry.VolumeID,
+				ProfileConfig: entry.ProfileConfig,
+				Attempts:      nextAttempts,
+				LastError:     err.Error(),
+				NextRetryAt:   nextRetry,
+			}); qErr != nil {
+				slog.Warn("Failed to update pending replica cleanup retry state", "worker_name", entry.WorkerName, "volume_id", entry.VolumeID, "error", qErr)
+			}
+			continue
+		}
+		if err := m.db.DeletePendingReplicaCleanup(entry.WorkerName, entry.VolumeID); err != nil {
+			slog.Warn("Failed to delete completed pending replica cleanup", "worker_name", entry.WorkerName, "volume_id", entry.VolumeID, "error", err)
+		}
+	}
+	if m.metrics != nil {
+		if count, err := m.db.CountPendingReplicaCleanups(); err == nil {
+			m.metrics.observePendingReplicaCleanups(count)
+		}
 	}
 }
 
@@ -577,8 +671,8 @@ func (m *Manager) destroyWorker(ctx context.Context, workerID string) error {
 		return cleanupErr
 	}
 
-	if err := m.db.UpdateWorkerStatus(workerID, model.WorkerStopped, ""); err != nil {
-		return fmt.Errorf("mark worker stopped: %w", err)
+	if err := m.db.MarkWorkerDestroyed(workerID); err != nil {
+		return fmt.Errorf("mark worker destroyed: %w", err)
 	}
 	m.observeWorkerByID(workerID)
 	if err := m.db.RecordEvent(workerID, "worker_destroyed", fmt.Sprintf("Worker %s destroyed", worker.Name), ""); err != nil {

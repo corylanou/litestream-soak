@@ -159,6 +159,12 @@ func (m *Manager) RunVolumeInventoryMonitor(ctx context.Context, interval, unatt
 }
 
 func (m *Manager) syncVolumeInventory(ctx context.Context, unattachedVolumeTTL time.Duration) {
+	if m.db != nil && m.metrics != nil {
+		if workers, err := m.db.ListWorkers(""); err == nil {
+			m.metrics.observeEvidenceHolds(workers, time.Now().UTC())
+		}
+	}
+
 	volumes, err := m.inventoryProvider().listFresh(ctx, m.appName)
 	if err != nil {
 		slog.Warn("Failed to list Fly volumes", "app", m.appName, "error", err)
@@ -192,6 +198,9 @@ func (m *Manager) destroyStaleUnattachedWorkerVolumes(ctx context.Context, volum
 		if m.volumeGCHeld(ctx, volumeID, attempt.VolumeName, attempt, now) {
 			continue
 		}
+		if m.volumeReservedByProvisioning(volumeID, attempt.VolumeName) {
+			continue
+		}
 		volume, ok := inventory[volumeID]
 		if !ok {
 			m.verifyMissingVolumeGCAttempt(ctx, attempt, cutoff, now)
@@ -208,6 +217,9 @@ func (m *Manager) destroyStaleUnattachedWorkerVolumes(ctx context.Context, volum
 			continue
 		}
 		if m.volumeGCHeld(ctx, volume.ID, volume.Name, nil, now) {
+			continue
+		}
+		if m.volumeReservedByProvisioning(volume.ID, volume.Name) {
 			continue
 		}
 
@@ -248,13 +260,42 @@ func isStaleUnattachedWorkerVolumeCandidate(volume flyapi.Volume, cutoff time.Ti
 	if strings.TrimSpace(volume.AttachedMachineID) != "" {
 		return false
 	}
-	if !strings.HasPrefix(strings.TrimSpace(volume.Name), workerVolumeNamePrefix) {
+	if !isWorkerVolumeName(strings.TrimSpace(volume.Name)) {
 		return false
 	}
 	if volume.CreatedAt.IsZero() {
 		return false
 	}
 	return !volume.CreatedAt.After(cutoff)
+}
+
+func isWorkerVolumeName(name string) bool {
+	if strings.HasPrefix(name, workerVolumeNamePrefix) {
+		return true
+	}
+	const attemptPrefix = "soak_"
+	if !strings.HasPrefix(name, attemptPrefix) || len(name) != len(attemptPrefix)+24 {
+		return false
+	}
+	for i := len(attemptPrefix); i < len(name); i++ {
+		c := name[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Manager) volumeReservedByProvisioning(volumeID, volumeName string) bool {
+	if m.db == nil {
+		return false
+	}
+	reserved, err := m.db.HasActiveProvisioningForVolume(strings.TrimSpace(volumeID), strings.TrimSpace(volumeName))
+	if err != nil {
+		slog.Warn("Failed to check active provisioning for volume GC; skipping deletion", "volume_id", volumeID, "volume_name", volumeName, "error", err)
+		return true
+	}
+	return reserved
 }
 
 func (m *Manager) reconcileVolumeGCAttempt(ctx context.Context, volume flyapi.Volume, attempt *model.VolumeGCAttempt, cutoff, now time.Time) {

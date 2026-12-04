@@ -384,6 +384,21 @@ var (
 		Name: "soak_control_volume_gc_skipped_total",
 		Help: "Number of times stale unattached worker volumes were skipped because their Fly state was not safe for deletion.",
 	}, []string{"app_name", "region", "volume_id", "volume_name", "volume_state", "destroy_requested"})
+
+	controlEvidenceHoldCount = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "soak_control_evidence_hold_count",
+		Help: "Number of workers currently retained under an evidence hold.",
+	})
+
+	controlEvidenceHoldOldestAgeSeconds = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "soak_control_evidence_hold_oldest_age_seconds",
+		Help: "Age in seconds of the oldest active worker evidence hold (0 when none are held).",
+	})
+
+	controlPendingReplicaCleanups = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "soak_control_pending_replica_cleanups",
+		Help: "Number of failed S3 replica prefix cleanups queued for retry.",
+	})
 )
 
 func NewControlMetrics(db *model.DB) *controlMetrics {
@@ -417,6 +432,10 @@ func (m *controlMetrics) syncFromDB(ctx context.Context, db *model.DB) error {
 	workers, err := db.ListWorkers("")
 	if err != nil {
 		return err
+	}
+	m.observeEvidenceHolds(workers, time.Now().UTC())
+	if count, err := db.CountPendingReplicaCleanups(); err == nil {
+		m.observePendingReplicaCleanups(count)
 	}
 
 	for _, worker := range workers {
@@ -1320,6 +1339,37 @@ func (m *controlMetrics) observeVolumes(appName string, volumes []flyapi.Volume)
 		controlAppVolumeCount.WithLabelValues(state.labels...).Set(state.count)
 		controlAppVolumeSizeGB.WithLabelValues(state.labels...).Set(state.totalGB)
 	}
+}
+
+func (m *controlMetrics) observeEvidenceHolds(workers []model.Worker, now time.Time) {
+	var heldCount int
+	var oldest time.Time
+	for _, worker := range workers {
+		if !worker.EvidenceHeld() || worker.EvidenceHoldAt == nil {
+			continue
+		}
+		heldCount++
+		if oldest.IsZero() || worker.EvidenceHoldAt.Before(oldest) {
+			oldest = *worker.EvidenceHoldAt
+		}
+	}
+	controlEvidenceHoldCount.Set(float64(heldCount))
+	if heldCount == 0 || oldest.IsZero() {
+		controlEvidenceHoldOldestAgeSeconds.Set(0)
+		return
+	}
+	age := now.Sub(oldest).Seconds()
+	if age < 0 {
+		age = 0
+	}
+	controlEvidenceHoldOldestAgeSeconds.Set(age)
+}
+
+func (m *controlMetrics) observePendingReplicaCleanups(count int) {
+	if count < 0 {
+		count = 0
+	}
+	controlPendingReplicaCleanups.Set(float64(count))
 }
 func metricValueOrUnknown(v string) string {
 	if v == "" {

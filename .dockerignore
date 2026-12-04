@@ -1,6 +1,13 @@
 .git
+.claude/
+.local/
+.local-rig/
+artifacts/
 bin/
+docs/
+grafana/
 tmp/
+README.md
 /soakctl
 /soakworker
 *.db
@@ -9,5 +16,3 @@ tmp/
 *.restored
 .env
 .envrc
-
-.local/

@@ -83,15 +83,26 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Build images and record compiler metadata
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build images with GHA layer cache
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.${{ matrix.component }}
+          load: true
+          tags: soak-${{ matrix.component }}:ci
+          build-args: |
+            LITESTREAM_SHA=4ed7a308f6271ebfd2b0a6e4b70b03011a37e4a3
+          cache-from: type=gha,scope=ci-${{ matrix.component }}
+          cache-to: type=gha,mode=min,scope=ci-${{ matrix.component }}
+
+      - name: Record compiler metadata
         env:
           COMPONENT: ${{ matrix.component }}
           LITESTREAM_SHA: 4ed7a308f6271ebfd2b0a6e4b70b03011a37e4a3
         run: |
           echo "litestream_sha=${LITESTREAM_SHA}"
-          docker build --progress=plain -f "Dockerfile.${COMPONENT}" \
-            --build-arg LITESTREAM_SHA="${LITESTREAM_SHA}" \
-            -t "soak-${COMPONENT}:ci" .
           docker run --rm --entrypoint sh "soak-${COMPONENT}:ci" \
             -c 'cat /opt/soak/*.buildinfo'
 

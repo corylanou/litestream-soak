@@ -3,15 +3,20 @@ ENV GOTOOLCHAIN=local
 RUN go version
 WORKDIR /src/soak
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
 COPY . .
-RUN go build -ldflags "-s -w" -o /usr/local/bin/soakctl ./cmd/soakctl
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/go/pkg/mod \
+    go build -ldflags "-s -w" -o /usr/local/bin/soakctl ./cmd/soakctl
 RUN go version -m /usr/local/bin/soakctl >/tmp/soakctl.buildinfo && cat /tmp/soakctl.buildinfo
 
 FROM golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0 AS flyctl
 ENV GOTOOLCHAIN=local
 COPY scripts/build-flyctl.sh /opt/build/
-RUN bash /opt/build/build-flyctl.sh /src/flyctl /usr/local/bin/flyctl
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/go/pkg/mod \
+    bash /opt/build/build-flyctl.sh /src/flyctl /usr/local/bin/flyctl
 RUN go version -m /usr/local/bin/flyctl && mkdir -p /tmp/security/flyctl && \
     cp /usr/local/bin/flyctl.* /tmp/security/flyctl/
 

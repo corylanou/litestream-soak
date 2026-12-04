@@ -59,7 +59,10 @@ module graph. CI attaches binary scans; the optional source scan records the
 additional call traces.
 
 Deployment jobs use the same build script and Go 1.26.11 compiler, required by
-containerd v2.3.6. The harness, workload, and Litestream builders also use Go
+containerd v2.3.6. `.github/actions/setup-flyctl` caches the compiled binary in
+GitHub Actions cache keyed on `scripts/build-flyctl.sh` and the Go toolchain
+version so unchanged pins are reused across deploy jobs without rebuilding cold.
+The harness, workload, and Litestream builders also use Go
 1.26.11 to address the standard library advisories GO-2026-6608 through
 GO-2026-6617, GO-2026-6809 (crypto/x509 distrust of compromised
 intermediates, fixed in Go 1.26.10), and GO-2026-6859 (net/http HTTP/1 server

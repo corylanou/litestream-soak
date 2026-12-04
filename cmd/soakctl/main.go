@@ -148,6 +148,7 @@ func main() {
 		PRKeepAliveLabel:      prKeepAliveLabel,
 	}, deployer, mgr)
 	prStatePoller := orchestrator.NewPRStatePoller(orchestrator.PRStatePollerConfig{
+		GitHubToken:                  strings.TrimSpace(os.Getenv("GITHUB_TOKEN")),
 		RepositoryAllowlist:          prRepositoryAllowlist,
 		KeepAliveLabel:               prKeepAliveLabel,
 		PollInterval:                 prStatePollInterval,
@@ -234,6 +235,7 @@ func main() {
 		go mgr.RunPlatformLogMonitor(ctx, platformLogPollInterval)
 	}
 	go mgr.RunVolumeInventoryMonitor(ctx, volumeInventoryPollInterval, unattachedVolumeTTL)
+	go mgr.RunPendingReplicaCleanupLoop(ctx, volumeInventoryPollInterval)
 
 	slog.Info("soakctl starting",
 		"listen", listenAddr,

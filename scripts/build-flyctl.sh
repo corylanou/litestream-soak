@@ -5,7 +5,10 @@ binary=${2:?absolute output binary required}
 [[ "$binary" = /* ]] || exit 2
 source_sha=0284ecf29deec3209991ef9bb23ecb97765c7fc8
 version=0.4.114-soak.2
-git clone https://github.com/superfly/flyctl.git "$source_dir"
+mkdir -p "$source_dir"
+git -C "$source_dir" init -q
+git -C "$source_dir" remote add origin https://github.com/superfly/flyctl.git
+git -C "$source_dir" fetch --depth=1 origin "$source_sha"
 git -C "$source_dir" checkout --detach "$source_sha"
 test "$(git -C "$source_dir" rev-parse HEAD)" = "$source_sha"
 cd "$source_dir"
@@ -16,6 +19,10 @@ go mod edit -require=golang.org/x/net@v0.62.0
 go mod edit -require=github.com/klauspost/compress@v1.20.2
 go mod edit -require=github.com/andybalholm/brotli@v1.2.7
 go mod edit -require=github.com/chainguard-dev/kaniko@v1.25.20
+go mod edit -require=github.com/mark3labs/mcp-go@v1.5.1-0.20261109144041-2f5b9637ea84
+go mod edit -require=go.opentelemetry.io/otel@v1.47.0
+go mod edit -require=go.opentelemetry.io/otel/sdk@v1.47.0
+go mod edit -require=go.opentelemetry.io/otel/trace@v1.47.0
 go mod tidy
 go mod verify
 git diff -- go.mod go.sum >"${binary}.dependency.patch"

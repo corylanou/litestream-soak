@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS workers (
     resume_trigger TEXT NOT NULL DEFAULT '',
     last_probe_at DATETIME,
     evidence_hold_at DATETIME,
-    evidence_hold_reason TEXT NOT NULL DEFAULT ''
+    evidence_hold_reason TEXT NOT NULL DEFAULT '',
+    resources_destroyed_at DATETIME
 );
 
 CREATE TABLE IF NOT EXISTS expected_worker_runs (
@@ -144,12 +145,12 @@ CREATE TABLE IF NOT EXISTS volume_gc_attempts (
     request_accepted BOOLEAN NOT NULL DEFAULT FALSE
 );
 
-CREATE INDEX IF NOT EXISTS idx_verifications_worker ON verifications(worker_id);
+DROP INDEX IF EXISTS idx_verifications_worker;
 CREATE INDEX IF NOT EXISTS idx_verifications_worker_started ON verifications(worker_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_verifications_worker_failed_started ON verifications(worker_id, passed, status, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_verifications_passed_status_started ON verifications(passed, status, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_verifications_started ON verifications(started_at DESC);
-CREATE INDEX IF NOT EXISTS idx_events_worker ON events(worker_id);
+DROP INDEX IF EXISTS idx_events_worker;
 CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
 CREATE INDEX IF NOT EXISTS idx_events_worker_created ON events(worker_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_workers_status ON workers(status);
@@ -242,6 +243,14 @@ func Open(path string) (*DB, error) {
 	if err := ensureRCGateColumns(writer); err != nil {
 		_ = writer.Close()
 		return nil, fmt.Errorf("ensure rc gate columns: %w", err)
+	}
+	if _, err := writer.Exec(pendingReplicaCleanupSchema); err != nil {
+		_ = writer.Close()
+		return nil, fmt.Errorf("ensure pending replica cleanups: %w", err)
+	}
+	if _, err := writer.Exec(`UPDATE verifications SET status = lower(trim(status)) WHERE status != lower(trim(status))`); err != nil {
+		_ = writer.Close()
+		return nil, fmt.Errorf("normalize verification statuses: %w", err)
 	}
 	if err := ensureEvidenceJournal(writer); err != nil {
 		_ = writer.Close()
@@ -382,6 +391,25 @@ func ensureWorkerColumns(db *sql.DB) error {
 		if _, err := db.Exec(statement); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
 			return err
 		}
+	}
+
+	// Add resources_destroyed_at separately so we can run a one-time backfill
+	// for pre-existing stopped workers on the exact upgrade that introduces it.
+	if _, err := db.Exec(`ALTER TABLE workers ADD COLUMN resources_destroyed_at DATETIME`); err == nil {
+		if _, err := db.Exec(`
+			UPDATE workers
+			SET resources_destroyed_at = updated_at
+			WHERE status = 'stopped'
+			  AND evidence_hold_at IS NULL
+			  AND resources_destroyed_at IS NULL
+			  AND (
+				EXISTS (SELECT 1 FROM events e WHERE e.worker_id = workers.id AND e.event_type = 'worker_destroyed')
+				OR updated_at < datetime('now', '-30 days')
+			  )`); err != nil {
+			return err
+		}
+	} else if !strings.Contains(err.Error(), "duplicate column name") {
+		return err
 	}
 
 	return nil
