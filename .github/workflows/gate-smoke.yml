@@ -1,0 +1,177 @@
+name: gate-smoke
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/gate-smoke.yml
+      - internal/worker/config.go
+      - internal/worker/vfs*.go
+      - internal/worker/walreset*.go
+      - internal/worker/follow*.go
+      - internal/worker/ltx_coverage*.go
+      - internal/orchestrator/rc_gate.go
+      - internal/orchestrator/dormancy.go
+      - scripts/coverage-*.sh
+      - cmd/soakcoverage/**
+      - internal/coverage/**
+  workflow_dispatch:
+    inputs:
+      litestream_ref:
+        description: Litestream ref or SHA to build
+        default: main
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gate-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOTOOLCHAIN: local
+  WORKLOAD_SHA: ae88b164dd6304bcbb654a681df767ee59042eed
+  MINIO_COMMIT: 01ce918d8279a20e4706b96a64396146894adee4
+  MINIO_RELEASE: RELEASE.2025-09-07T16-13-09Z
+  MINIO_VERSION: 2025-09-07T16:13:09Z
+  MC_COMMIT: 7394ce0dd2a80935aded936b09fa12cbb3cb8096
+  MC_RELEASE: RELEASE.2025-08-13T08-35-41Z
+  MC_VERSION: 2025-08-13T08:35:41Z
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      litestream_sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - id: resolve
+        name: Resolve Litestream SHA
+        env:
+          LITESTREAM_REF: ${{ inputs.litestream_ref || 'main' }}
+        run: echo "sha=$(scripts/resolve-litestream-sha.sh "$LITESTREAM_REF")" >> "$GITHUB_OUTPUT"
+
+      - name: Build Litestream, VFS extension, and workload binaries
+        env:
+          LITESTREAM_SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          for role in candidate workload; do
+            revision="$LITESTREAM_SHA"
+            command_name=litestream
+            if [ "$role" = workload ]; then revision="$WORKLOAD_SHA"; command_name=litestream-test; fi
+            src="$RUNNER_TEMP/src-$role"
+            git init -q "$src"
+            git -C "$src" fetch --depth=1 https://github.com/benbjohnson/litestream.git "$revision"
+            git -C "$src" checkout -q --detach FETCH_HEAD
+            required="$(sed -n 's/^go //p' "$src/go.mod")"
+            toolchain=local
+            if [ "$(printf '%s\n' "$(go env GOVERSION | sed 's/^go//')" "$required" | sort -V | tail -n 1)" != "$(go env GOVERSION | sed 's/^go//')" ]; then
+              toolchain="go$required"
+            fi
+            GOTOOLCHAIN="$toolchain" CGO_CFLAGS=-DSQLITE_DEFAULT_WAL_AUTOCHECKPOINT=0 go -C "$src" build \
+              -ldflags "-s -w -X main.Version=$revision" -o "$RUNNER_TEMP/bin/$command_name" "./cmd/$command_name"
+            if [ "$role" = candidate ]; then
+              GOTOOLCHAIN="$toolchain" CGO_ENABLED=1 go -C "$src" build \
+                -tags vfs,SQLITE3VFS_LOADABLE_EXT \
+                -buildmode=c-archive \
+                -o "$RUNNER_TEMP/litestream-vfs.a" ./cmd/litestream-vfs
+              cp "$RUNNER_TEMP/litestream-vfs.h" "$src/src/litestream-vfs.h"
+              gcc -DSQLITE3VFS_LOADABLE_EXT -fPIC -shared \
+                -o "$RUNNER_TEMP/bin/litestream-vfs.so" \
+                "$src/src/litestream-vfs.c" "$RUNNER_TEMP/litestream-vfs.a" -lpthread -ldl -lm
+            fi
+            if [ "$role" = workload ]; then
+              GOTOOLCHAIN="$toolchain" go -C "$src" build \
+                -ldflags "-s -w -X main.Version=$revision" -o "$RUNNER_TEMP/bin/litestream-test-populate" "./cmd/litestream-test"
+            fi
+          done
+          go build -o "$RUNNER_TEMP/bin/soakworker" ./cmd/soakworker
+          go build -o "$RUNNER_TEMP/bin/soakcoverage" ./cmd/soakcoverage
+          sqlite3 :memory: ".load $RUNNER_TEMP/bin/litestream-vfs.so" "SELECT 'vfs extension loads'"
+
+      - name: Restore cached MinIO and mc binaries
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/soak-minio
+          key: ${{ runner.os }}-minio-${{ env.MINIO_COMMIT }}-mc-${{ env.MC_COMMIT }}-${{ hashFiles('go.mod') }}
+
+      - name: Build pinned MinIO server and client
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          cache_dir="$HOME/.cache/soak-minio"
+          mkdir -p "$cache_dir"
+          if [ ! -x "$cache_dir/minio" ] || [ ! -x "$cache_dir/mc" ]; then
+            GOBIN="$cache_dir" go install -trimpath -ldflags "-X github.com/minio/minio/cmd.Version=${MINIO_VERSION} -X github.com/minio/minio/cmd.ReleaseTag=${MINIO_RELEASE} -X github.com/minio/minio/cmd.CommitID=${MINIO_COMMIT}" "github.com/minio/minio@${MINIO_COMMIT}"
+            GOBIN="$cache_dir" go install -trimpath -ldflags "-X github.com/minio/mc/cmd.Version=${MC_VERSION} -X github.com/minio/mc/cmd.ReleaseTag=${MC_RELEASE} -X github.com/minio/mc/cmd.CommitID=${MC_COMMIT}" "github.com/minio/mc@${MC_COMMIT}"
+          fi
+          cp "$cache_dir/minio" "$cache_dir/mc" "$RUNNER_TEMP/bin/"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gate-smoke-bin
+          path: ${{ runner.temp }}/bin/
+          retention-days: 1
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: gate-vfs
+            duration: "720"
+          - shard: follow
+            duration: "420"
+          - shard: gate-walreset
+            duration: "900"
+    env:
+      COVERAGE_OUT: /mnt/gate-smoke/${{ matrix.shard }}
+      COVERAGE_DURATION: ${{ matrix.duration }}
+      COVERAGE_VERIFY_INTERVAL: "2m"
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: gate-smoke-bin
+          path: ${{ runner.temp }}/bin
+
+      - name: Prepare runner
+        run: |
+          chmod +x "$RUNNER_TEMP"/bin/*
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          sudo mkdir -p /mnt/gate-smoke
+          sudo chown "$(id -u):$(id -g)" /mnt/gate-smoke
+
+      - name: Start MinIO backend
+        run: scripts/coverage-backend.sh start "${{ matrix.shard }}"
+
+      - name: Run gate smoke shard
+        run: scripts/coverage-shard.sh run "${{ matrix.shard }}"
+
+      - name: Stop MinIO backend
+        if: always()
+        run: scripts/coverage-backend.sh stop "${{ matrix.shard }}"
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: gate-smoke-${{ matrix.shard }}-logs
+          path: |
+            ${{ env.COVERAGE_OUT }}/worker.log
+            ${{ env.COVERAGE_OUT }}/coverage.json
+            ${{ env.COVERAGE_OUT }}/results.jsonl
+            ${{ runner.temp }}/coverage-backend/*.log
+          retention-days: 7
+          if-no-files-found: ignore

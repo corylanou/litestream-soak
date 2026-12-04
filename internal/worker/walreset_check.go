@@ -372,10 +372,16 @@ type walResetCheck struct {
 }
 
 func newWALResetCheck(cfg Config) *walResetCheck {
+	pause := walResetCyclePause
+	if raw := strings.TrimSpace(os.Getenv("WAL_RESET_CYCLE_PAUSE")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			pause = d
+		}
+	}
 	check := &walResetCheck{
 		cfg:             cfg,
 		clock:           time.Now,
-		pause:           walResetCyclePause,
+		pause:           pause,
 		burstBytes:      walResetBurstBytes,
 		readerHoldBytes: walResetReaderHoldBytes,
 		burstBudget:     walResetBurstBudget,
