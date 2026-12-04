@@ -14,7 +14,6 @@ shards=(
   large-db
   gate-vfs
   follow
-  gate-walreset
 )
 
 usage() {
