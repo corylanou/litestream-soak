@@ -236,6 +236,7 @@ func main() {
 	}
 	go mgr.RunVolumeInventoryMonitor(ctx, volumeInventoryPollInterval, unattachedVolumeTTL)
 	go mgr.RunPendingReplicaCleanupLoop(ctx, volumeInventoryPollInterval)
+	go mgr.RunMissingFlyMachineMonitor(ctx, volumeInventoryPollInterval)
 
 	slog.Info("soakctl starting",
 		"listen", listenAddr,

@@ -104,3 +104,27 @@ func (d *DB) CountPendingReplicaCleanups() (int, error) {
 	}
 	return count, nil
 }
+
+func (d *DB) ListAllPendingReplicaCleanups() ([]PendingReplicaCleanup, error) {
+	rows, err := d.query(`
+		SELECT worker_name, volume_id, worker_id, profile_config, attempts, last_error, created_at, next_retry_at
+		FROM pending_replica_cleanups
+		ORDER BY worker_name ASC, volume_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]PendingReplicaCleanup, 0)
+	for rows.Next() {
+		var e PendingReplicaCleanup
+		if err := rows.Scan(&e.WorkerName, &e.VolumeID, &e.WorkerID, &e.ProfileConfig, &e.Attempts, &e.LastError, &e.CreatedAt, &e.NextRetryAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}

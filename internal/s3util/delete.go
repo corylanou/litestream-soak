@@ -72,6 +72,70 @@ func DeletePrefix(ctx context.Context, cfg Config, prefix string) (int, error) {
 	return client.DeletePrefix(ctx, prefix)
 }
 
+// ListCommonPrefixes returns the immediate child prefixes under prefix separated
+// by delimiter (typically "/"), using S3 ListObjectsV2.
+func ListCommonPrefixes(ctx context.Context, cfg Config, prefix, delimiter string) ([]string, error) {
+	client, err := NewClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return client.ListCommonPrefixes(ctx, prefix, delimiter)
+}
+
+func (c *Client) ListCommonPrefixes(ctx context.Context, prefix, delimiter string) ([]string, error) {
+	if delimiter == "" {
+		delimiter = "/"
+	}
+	var prefixes []string
+	continuationToken := ""
+	for {
+		query := url.Values{}
+		query.Set("list-type", "2")
+		query.Set("max-keys", "1000")
+		query.Set("delimiter", delimiter)
+		if prefix != "" {
+			query.Set("prefix", prefix)
+		}
+		if continuationToken != "" {
+			query.Set("continuation-token", continuationToken)
+		}
+		req, err := c.newRequest(ctx, http.MethodGet, query, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("list common prefixes: %w", err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("read list common prefixes response: %w", readErr)
+		}
+		if resp.StatusCode >= 400 {
+			return nil, fmt.Errorf("list common prefixes failed: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		var result listBucketResult
+		if err := xml.Unmarshal(body, &result); err != nil {
+			return nil, fmt.Errorf("decode list common prefixes response: %w", err)
+		}
+		for _, cp := range result.CommonPrefixes {
+			if p := strings.TrimSpace(cp.Prefix); p != "" {
+				prefixes = append(prefixes, p)
+			}
+		}
+		if !result.IsTruncated {
+			break
+		}
+		continuationToken = strings.TrimSpace(result.NextContinuationToken)
+		if continuationToken == "" {
+			return nil, fmt.Errorf("list common prefixes truncated without continuation token")
+		}
+	}
+	sort.Strings(prefixes)
+	return prefixes, nil
+}
+
 func (c *Client) DeletePrefix(ctx context.Context, prefix string) (int, error) {
 	prefix = strings.Trim(prefix, "/")
 	if prefix == "" {
@@ -364,6 +428,9 @@ type listBucketResult struct {
 	Contents              []struct {
 		Key string `xml:"Key"`
 	} `xml:"Contents"`
+	CommonPrefixes []struct {
+		Prefix string `xml:"Prefix"`
+	} `xml:"CommonPrefixes"`
 }
 
 type deleteObjectsRequest struct {

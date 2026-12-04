@@ -333,6 +333,7 @@ func (a *API) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/resume-dormant", a.handleResumeDormantWorkers)
 	mux.HandleFunc("POST /api/admin/pause-source", a.handlePauseSourceWorkers)
 	mux.HandleFunc("POST /api/admin/teardown-source", a.handleTeardownSource)
+	mux.HandleFunc("GET /api/admin/replica-orphans", a.handleAuditReplicaOrphans)
 	mux.HandleFunc("POST /api/admin/rc-gates", a.handleRegisterRCGate)
 	mux.HandleFunc("GET /api/rc-gates", a.handleListRCGates)
 	mux.HandleFunc("GET /api/workers/{id}", a.handleGetWorker)

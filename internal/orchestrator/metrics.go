@@ -399,6 +399,16 @@ var (
 		Name: "soak_control_pending_replica_cleanups",
 		Help: "Number of failed S3 replica prefix cleanups queued for retry.",
 	})
+
+	controlMissingFlyMachineWorkers = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "soak_control_missing_fly_machine_workers",
+		Help: "Number of degraded non-held workers whose Fly machine no longer exists.",
+	})
+
+	controlS3OrphanPrefixCount = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "soak_control_s3_orphan_prefix_count",
+		Help: "Number of top-level soak/ S3 prefixes not matching any active, held, or queued-cleanup worker (updated on audit).",
+	})
 )
 
 func NewControlMetrics(db *model.DB) *controlMetrics {
@@ -1370,6 +1380,20 @@ func (m *controlMetrics) observePendingReplicaCleanups(count int) {
 		count = 0
 	}
 	controlPendingReplicaCleanups.Set(float64(count))
+}
+
+func (m *controlMetrics) observeMissingFlyMachines(count int) {
+	if count < 0 {
+		count = 0
+	}
+	controlMissingFlyMachineWorkers.Set(float64(count))
+}
+
+func (m *controlMetrics) observeS3OrphanPrefixes(count int) {
+	if count < 0 {
+		count = 0
+	}
+	controlS3OrphanPrefixCount.Set(float64(count))
 }
 func metricValueOrUnknown(v string) string {
 	if v == "" {

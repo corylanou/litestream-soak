@@ -503,3 +503,141 @@ func TestGateProfileEnvDerivesFromRealGateSpec(t *testing.T) {
 		t.Fatal("GateProfileEnv(nonexistent-gate) = nil, want error")
 	}
 }
+
+func TestCheckMissingFlyMachinesRecordsDeduplicatedEventAndMetric(t *testing.T) {
+	t.Parallel()
+
+	db := openTestDB(t)
+	heldAt := time.Now().UTC().Add(-2 * time.Hour)
+	for _, w := range []*model.Worker{
+		{
+			ID: "worker-zombie", AppName: "litestream-soak", Name: "worker-zombie",
+			Status: model.WorkerDegraded, Source: "up-dead", GitSHA: "s1", LitestreamSHA: "l1",
+			ProfileName: "gate-upgrade-follow", ProfileConfig: "{}", FlyMachineID: "mach-gone",
+		},
+		{
+			ID: "worker-alive", AppName: "litestream-soak", Name: "worker-alive",
+			Status: model.WorkerDegraded, Source: "main", GitSHA: "s1", LitestreamSHA: "l1",
+			ProfileName: "sentinel-single", ProfileConfig: "{}", FlyMachineID: "mach-live",
+		},
+		{
+			ID: "worker-held", AppName: "litestream-soak", Name: "worker-held",
+			Status: model.WorkerDegraded, Source: "rc-1", GitSHA: "s1", LitestreamSHA: "l1",
+			ProfileName: "gate-large-db", ProfileConfig: "{}", FlyMachineID: "mach-held-gone",
+			EvidenceHoldAt: &heldAt,
+		},
+	} {
+		if err := db.CreateWorker(w); err != nil {
+			t.Fatalf("CreateWorker(%s) error = %v", w.ID, err)
+		}
+		if w.EvidenceHoldAt != nil {
+			if err := db.SetWorkerEvidenceHold(w.ID, "investigating"); err != nil {
+				t.Fatalf("SetWorkerEvidenceHold(%s) error = %v", w.ID, err)
+			}
+		}
+	}
+
+	flyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/apps/litestream-soak/machines" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":"mach-live","name":"worker-alive","state":"started"}]`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer flyServer.Close()
+
+	flyClient := flyapi.NewClientWithBaseURL("litestream-soak", "token", flyServer.URL)
+	mgr := NewManager(flyClient, db, NewControlMetrics(db), nil, "litestream-soak", ReplicaConfig{}, "", "")
+
+	if got := mgr.CheckMissingFlyMachines(t.Context()); got != 1 {
+		t.Fatalf("CheckMissingFlyMachines() = %d, want 1", got)
+	}
+	if got := testutil.ToFloat64(controlMissingFlyMachineWorkers); got != 1 {
+		t.Fatalf("soak_control_missing_fly_machine_workers = %v, want 1", got)
+	}
+	// Second pass within 24h must deduplicate the event.
+	mgr.CheckMissingFlyMachines(t.Context())
+	events, err := db.ListWorkerEvents("worker-zombie", 10)
+	if err != nil {
+		t.Fatalf("ListWorkerEvents() error = %v", err)
+	}
+	missingEvents := 0
+	for _, ev := range events {
+		if ev.EventType == eventFlyMachineMissing {
+			missingEvents++
+		}
+	}
+	if missingEvents != 1 {
+		t.Fatalf("fly_machine_missing event count = %d, want 1", missingEvents)
+	}
+}
+
+func TestAuditOrphanReplicaPrefixesIdentifiesOrphansReadOnly(t *testing.T) {
+	t.Parallel()
+
+	db := openTestDB(t)
+	if err := db.CreateWorker(&model.Worker{
+		ID: "worker-main-sentinel-single", AppName: "litestream-soak", Name: "worker-main-sentinel-single",
+		Status: model.WorkerRunning, Source: "main", GitSHA: "s1", LitestreamSHA: "l1",
+		ProfileName: "sentinel-single", ProfileConfig: "{}", FlyVolumeID: "vol-live",
+	}); err != nil {
+		t.Fatalf("CreateWorker() error = %v", err)
+	}
+	if err := db.UpsertPendingReplicaCleanup(model.PendingReplicaCleanup{
+		WorkerID: "worker-pending", WorkerName: "worker-pending", VolumeID: "vol-1",
+		Attempts: 1, NextRetryAt: time.Now().UTC().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("UpsertPendingReplicaCleanup() error = %v", err)
+	}
+
+	s3Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("audit must be read-only, got %s", r.Method)
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		switch r.URL.Query().Get("prefix") {
+		case "soak/":
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <IsTruncated>false</IsTruncated>
+  <CommonPrefixes><Prefix>soak/worker-main-sentinel-single/</Prefix></CommonPrefixes>
+  <CommonPrefixes><Prefix>soak/worker-pending/</Prefix></CommonPrefixes>
+  <CommonPrefixes><Prefix>soak/worker-pr-999-orphan/</Prefix></CommonPrefixes>
+</ListBucketResult>`))
+		case "soak/worker-main-sentinel-single/":
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <IsTruncated>false</IsTruncated>
+  <CommonPrefixes><Prefix>soak/worker-main-sentinel-single/vol-live/</Prefix></CommonPrefixes>
+  <CommonPrefixes><Prefix>soak/worker-main-sentinel-single/vol-old-orphan/</Prefix></CommonPrefixes>
+</ListBucketResult>`))
+		case "soak/worker-pending/":
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <IsTruncated>false</IsTruncated>
+  <CommonPrefixes><Prefix>soak/worker-pending/vol-1/</Prefix></CommonPrefixes>
+</ListBucketResult>`))
+		default:
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`))
+		}
+	}))
+	defer s3Server.Close()
+
+	mgr := NewManager(nil, db, NewControlMetrics(db), nil, "litestream-soak", ReplicaConfig{
+		Bucket: "test-bucket", Endpoint: s3Server.URL, AccessKey: "k", SecretKey: "s", Region: "auto",
+	}, "", "")
+
+	audit, err := mgr.AuditOrphanReplicaPrefixes(t.Context())
+	if err != nil {
+		t.Fatalf("AuditOrphanReplicaPrefixes() error = %v", err)
+	}
+	if audit.TotalPrefixes != 3 || audit.KnownPrefixes != 2 || len(audit.OrphanPrefixes) != 2 ||
+		audit.OrphanPrefixes[0] != "soak/worker-main-sentinel-single/vol-old-orphan/" ||
+		audit.OrphanPrefixes[1] != "soak/worker-pr-999-orphan/" {
+		t.Fatalf("unexpected audit = %+v", audit)
+	}
+	if got := testutil.ToFloat64(controlS3OrphanPrefixCount); got != 2 {
+		t.Fatalf("soak_control_s3_orphan_prefix_count = %v, want 2", got)
+	}
+}

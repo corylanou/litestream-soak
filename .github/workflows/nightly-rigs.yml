@@ -1,0 +1,90 @@
+name: nightly-rigs
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      litestream_ref:
+        description: Litestream ref or SHA to test
+        default: main
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-rigs-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  rig:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [l0-gap-heal, provider-request-canceled]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - id: resolve
+        name: Resolve Litestream SHA
+        env:
+          LITESTREAM_REF: ${{ inputs.litestream_ref || 'main' }}
+        run: echo "sha=$(scripts/resolve-litestream-sha.sh "$LITESTREAM_REF")" >> "$GITHUB_OUTPUT"
+
+      - name: Run local-rig scenario
+        env:
+          LITESTREAM_SHA: ${{ steps.resolve.outputs.sha }}
+          SCENARIO: ${{ matrix.scenario }}
+          S3_ENDPOINT: http://127.0.0.1:9000
+        run: |
+          bash scripts/local-rig-one-shot.sh "$SCENARIO" "$LITESTREAM_SHA" 1
+
+      - name: Stop MinIO emulator
+        if: always()
+        run: docker compose -f docker-compose.yml down -v || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nightly-rig-${{ matrix.scenario }}
+          include-hidden-files: true
+          path: .local-rig/one-shot/results/
+          retention-days: 7
+          if-no-files-found: warn
+
+  alert:
+    needs: [rig]
+    if: always() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Alert or resolve nightly rig issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RIG_RESULT: ${{ needs.rig.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="[nightly-rigs] Scheduled rig failure"
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)
+          if [ "$RIG_RESULT" != "success" ]; then
+            # shellcheck disable=SC2016
+            body=$(printf 'Scheduled `nightly-rigs` failed (`%s`).\n\n- Run: %s\n- Scenarios: `l0-gap-heal`, `provider-request-canceled`\n' "$RIG_RESULT" "$RUN_URL")
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            fi
+          elif [ -n "$existing" ]; then
+            gh issue close "$existing" --repo "$GITHUB_REPOSITORY" --comment "Resolved: scheduled nightly-rigs passed ($RUN_URL)."
+          fi
