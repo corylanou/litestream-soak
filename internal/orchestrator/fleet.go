@@ -57,6 +57,7 @@ func baseMainFleet() FleetSpec {
 				InitialSize:      "5MB",
 				VerifyInterval:   "30m",
 				VerifyType:       "integrity",
+				LTXCoverageCheck: true,
 				SnapshotInterval: "10m",
 				SyncInterval:     "1s",
 				VolumeSizeGB:     10,

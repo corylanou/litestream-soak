@@ -399,3 +399,80 @@ func TestArchiveAndDestroySourceRevisitsStoppedWorkerWithLiveResources(t *testin
 		t.Fatalf("Fly deletes = machines:%d volumes:%d, want 1/1", destroyedMachines.Load(), destroyedVolumes.Load())
 	}
 }
+
+func TestAuxiliaryCoveragePassPreservesPrimaryFailureHealthDormancyAndAlertDedupe(t *testing.T) {
+	t.Parallel()
+
+	db := openTestDB(t)
+	workerID := "worker-main-sentinel-single"
+	if err := db.CreateWorker(&model.Worker{
+		ID:            workerID,
+		AppName:       "litestream-soak",
+		Name:          workerID,
+		Status:        model.WorkerRunning,
+		Source:        "main",
+		GitSHA:        "sha1",
+		LitestreamSHA: "ls1",
+		ProfileName:   "sentinel-single",
+		ProfileConfig: "{}",
+	}); err != nil {
+		t.Fatalf("CreateWorker() error = %v", err)
+	}
+
+	now := time.Now().UTC()
+	// Record 3 failing integrity checks interleaved with 3 passing coverage checks.
+	for i := 0; i < 3; i++ {
+		ts := now.Add(-time.Duration(30-i*10) * time.Hour)
+		vFail := &model.Verification{
+			WorkerID:     workerID,
+			StartedAt:    ts,
+			Status:       "failed",
+			CheckType:    "integrity",
+			Passed:       false,
+			ErrorMessage: "restore checksum mismatch",
+		}
+		if err := db.RecordVerification(vFail); err != nil {
+			t.Fatalf("RecordVerification(fail %d) error = %v", i, err)
+		}
+		vCov := &model.Verification{
+			WorkerID:  workerID,
+			StartedAt: ts.Add(time.Minute),
+			Status:    "passed",
+			CheckType: "coverage",
+			Passed:    true,
+		}
+		if err := db.RecordVerification(vCov); err != nil {
+			t.Fatalf("RecordVerification(cov %d) error = %v", i, err)
+		}
+	}
+
+	// 1. Passing coverage check must see that integrity is still failing.
+	otherFailing, err := db.HasActiveFailingCheckType(workerID, "coverage")
+	if err != nil {
+		t.Fatalf("HasActiveFailingCheckType(coverage) error = %v", err)
+	}
+	if !otherFailing {
+		t.Fatal("HasActiveFailingCheckType(coverage) = false, want true")
+	}
+
+	// 2. Dormancy candidate detection must still detect the 3-failure integrity streak.
+	verifications, err := db.ListVerifications(workerID, 20)
+	if err != nil {
+		t.Fatalf("ListVerifications() error = %v", err)
+	}
+	cand, ok := detectDormancyCandidate(verifications, now, 24*time.Hour, 3)
+	if !ok || cand.Count != 3 {
+		t.Fatalf("detectDormancyCandidate() = (%+v, %v), want count=3, ok=true", cand, ok)
+	}
+
+	// 3. Alert deduplication must suppress a repeated identical integrity failure even
+	// when a passing coverage check sits between the two integrity failures.
+	dispatcher := NewAlertDispatcher(db, "", "", "")
+	latestFail := verifications[1] // verifications[0] is the latest coverage pass; [1] is the latest integrity fail.
+	if latestFail.CheckType != "integrity" || !latestFail.Failed() {
+		t.Fatalf("expected verifications[1] to be latest integrity failure, got %+v", latestFail)
+	}
+	if dispatcher.shouldAlertVerificationFailure(workerID, latestFail) {
+		t.Fatal("shouldAlertVerificationFailure() = true for repeated identical integrity failure after interleaved coverage pass, want false")
+	}
+}

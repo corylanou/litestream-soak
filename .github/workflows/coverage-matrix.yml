@@ -7,6 +7,7 @@ on:
       - scripts/coverage-*.sh
       - cmd/soakcoverage/**
       - internal/coverage/**
+      - internal/worker/populate*.go
   schedule:
     - cron: "41 5 * * *"
   workflow_dispatch:
@@ -80,21 +81,38 @@ jobs:
             fi
             GOTOOLCHAIN="$toolchain" CGO_CFLAGS=-DSQLITE_DEFAULT_WAL_AUTOCHECKPOINT=0 go -C "$src" build \
               -ldflags "-s -w -X main.Version=$revision" -o "$RUNNER_TEMP/bin/$command_name" "./cmd/$command_name"
+            if [ "$role" = workload ]; then
+              GOTOOLCHAIN="$toolchain" go -C "$src" build \
+                -ldflags "-s -w -X main.Version=$revision" -o "$RUNNER_TEMP/bin/litestream-test-populate" "./cmd/litestream-test"
+            fi
           done
           "$RUNNER_TEMP/bin/litestream" version
+          test -x "$RUNNER_TEMP/bin/litestream-test-populate"
 
       - name: Build soak worker and coverage checker
         run: |
           go build -o "$RUNNER_TEMP/bin/soakworker" ./cmd/soakworker
           go build -o "$RUNNER_TEMP/bin/soakcoverage" ./cmd/soakcoverage
 
+      - name: Restore cached MinIO and mc binaries
+        id: minio-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/soak-minio
+          key: ${{ runner.os }}-minio-${{ env.MINIO_COMMIT }}-mc-${{ env.MC_COMMIT }}-${{ hashFiles('go.mod') }}
+
       - name: Build pinned MinIO server and client
         env:
           CGO_ENABLED: "0"
           GOBIN: ${{ runner.temp }}/bin
         run: |
-          go install -trimpath -ldflags "-X github.com/minio/minio/cmd.Version=${MINIO_VERSION} -X github.com/minio/minio/cmd.ReleaseTag=${MINIO_RELEASE} -X github.com/minio/minio/cmd.CommitID=${MINIO_COMMIT}" "github.com/minio/minio@${MINIO_COMMIT}"
-          go install -trimpath -ldflags "-X github.com/minio/mc/cmd.Version=${MC_VERSION} -X github.com/minio/mc/cmd.ReleaseTag=${MC_RELEASE} -X github.com/minio/mc/cmd.CommitID=${MC_COMMIT}" "github.com/minio/mc@${MC_COMMIT}"
+          cache_dir="$HOME/.cache/soak-minio"
+          mkdir -p "$cache_dir"
+          if [ ! -x "$cache_dir/minio" ] || [ ! -x "$cache_dir/mc" ]; then
+            GOBIN="$cache_dir" go install -trimpath -ldflags "-X github.com/minio/minio/cmd.Version=${MINIO_VERSION} -X github.com/minio/minio/cmd.ReleaseTag=${MINIO_RELEASE} -X github.com/minio/minio/cmd.CommitID=${MINIO_COMMIT}" "github.com/minio/minio@${MINIO_COMMIT}"
+            GOBIN="$cache_dir" go install -trimpath -ldflags "-X github.com/minio/mc/cmd.Version=${MC_VERSION} -X github.com/minio/mc/cmd.ReleaseTag=${MC_RELEASE} -X github.com/minio/mc/cmd.CommitID=${MC_COMMIT}" "github.com/minio/mc@${MC_COMMIT}"
+          fi
+          cp "$cache_dir/minio" "$cache_dir/mc" "$RUNNER_TEMP/bin/"
           go version -m "$RUNNER_TEMP/bin/minio" | head -n 3
 
       - uses: actions/upload-artifact@v4
@@ -168,6 +186,8 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      check_status: ${{ steps.check.outputs.status }}
     steps:
       - uses: actions/checkout@v5
 
@@ -182,6 +202,7 @@ jobs:
           path: ${{ runner.temp }}/reports
 
       - name: Require every shard to report complete coverage
+        id: check
         env:
           LITESTREAM_SHA: ${{ needs.build.outputs.litestream_sha }}
           BUILD_RESULT: ${{ needs.build.result }}
@@ -190,9 +211,59 @@ jobs:
           chmod +x "$RUNNER_TEMP/bin/soakcoverage"
           echo "litestream_sha=$LITESTREAM_SHA build=$BUILD_RESULT shard=$SHARD_RESULT"
           status=0
-          "$RUNNER_TEMP/bin/soakcoverage" shards -dir "$RUNNER_TEMP/reports" -expect "$(scripts/coverage-shard.sh list)" || status=1
+          "$RUNNER_TEMP/bin/soakcoverage" shards -dir "$RUNNER_TEMP/reports" -expect "$(scripts/coverage-shard.sh list)" >"$RUNNER_TEMP/summary.txt" 2>&1 || status=1
+          cat "$RUNNER_TEMP/summary.txt"
           if [ "$BUILD_RESULT" != success ] || [ "$SHARD_RESULT" != success ]; then
-            echo "coverage incomplete: build=$BUILD_RESULT shard=$SHARD_RESULT" >&2
+            echo "coverage incomplete: build=$BUILD_RESULT shard=$SHARD_RESULT" | tee -a "$RUNNER_TEMP/summary.txt" >&2
             status=1
           fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
           exit "$status"
+
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'schedule'
+        with:
+          name: coverage-summary-text
+          path: ${{ runner.temp }}/summary.txt
+          retention-days: 1
+          if-no-files-found: ignore
+
+  alert:
+    needs: [build, shard, summary]
+    if: always() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage-summary-text
+          path: ${{ runner.temp }}
+        continue-on-error: true
+
+      - name: Alert or resolve nightly coverage issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHECK_STATUS: ${{ needs.summary.outputs.check_status }}
+          LITESTREAM_SHA: ${{ needs.build.outputs.litestream_sha }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          SHARD_RESULT: ${{ needs.shard.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="[coverage-matrix] Nightly soak coverage failure"
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)
+          if [ "${CHECK_STATUS:-1}" != "0" ]; then
+            summary_body=$(tail -n 60 "$RUNNER_TEMP/summary.txt" 2>/dev/null || echo "No summary output captured.")
+            # shellcheck disable=SC2016
+            body=$(printf 'Scheduled `coverage-matrix` failed.\n\n- Run: %s\n- Litestream SHA: `%s`\n- Build: `%s` / Shards: `%s`\n\n```\n%s\n```\n' "$RUN_URL" "${LITESTREAM_SHA:-unknown}" "$BUILD_RESULT" "$SHARD_RESULT" "$summary_body")
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            fi
+          elif [ -n "$existing" ]; then
+            gh issue close "$existing" --repo "$GITHUB_REPOSITORY" --comment "Resolved: scheduled coverage-matrix passed on Litestream ${LITESTREAM_SHA:-unknown} ($RUN_URL)."
+          fi

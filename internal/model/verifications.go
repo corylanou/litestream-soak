@@ -317,6 +317,27 @@ func (d *DB) ListRecentFailedVerifications(limit int) ([]Verification, error) {
 	return verifications, nil
 }
 
+// HasActiveFailingCheckType reports whether any check_type other than
+// excludeCheckType for workerID currently has a failing latest non-aborted,
+// non-pending verification.
+func (d *DB) HasActiveFailingCheckType(workerID, excludeCheckType string) (bool, error) {
+	var count int
+	err := d.queryRow(`
+		SELECT COUNT(1) FROM (
+			SELECT check_type, passed, status,
+				ROW_NUMBER() OVER (PARTITION BY check_type ORDER BY started_at DESC, id DESC) AS rn
+			FROM verifications
+			WHERE worker_id = ? AND status NOT IN ('aborted', 'pending')
+		)
+		WHERE rn = 1 AND check_type != ? AND (passed = 0 OR status = 'failed')`,
+		workerID, excludeCheckType,
+	).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
 func encodeFailureClassification(classification *reporting.FailureClassification) (string, error) {
 	if classification == nil {
 		return "", nil

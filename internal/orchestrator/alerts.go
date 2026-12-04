@@ -231,18 +231,35 @@ func (d *AlertDispatcher) shouldAlertVerificationFailure(workerID string, curren
 		return false
 	}
 
-	verifications, err := d.db.ListVerifications(workerID, 2)
+	verifications, err := d.db.ListVerifications(workerID, 10)
 	if err != nil || len(verifications) < 2 {
 		return true
 	}
 
-	previous := verifications[1]
-	if !previous.Failed() {
+	// Compare against the previous verification of the same check_type so an
+	// interleaved passing auxiliary check (e.g. "coverage") does not break
+	// failure alert deduplication.
+	var previous *model.Verification
+	for i := range verifications {
+		v := &verifications[i]
+		if current.ID != 0 && v.ID == current.ID {
+			continue
+		}
+		if current.ID == 0 && i == 0 {
+			continue
+		}
+		if v.CheckType != current.CheckType {
+			continue
+		}
+		previous = v
+		break
+	}
+	if previous == nil || !previous.Failed() {
 		return true
 	}
 
-	return inferFailureStage(&previous) != inferFailureStage(&current) ||
-		inferFailureSignature(&previous) != inferFailureSignature(&current)
+	return inferFailureStage(previous) != inferFailureStage(&current) ||
+		inferFailureSignature(previous) != inferFailureSignature(&current)
 }
 
 func (d *AlertDispatcher) buildVerificationPayload(id int64, worker model.Worker, verification model.Verification) alertWebhookPayload {

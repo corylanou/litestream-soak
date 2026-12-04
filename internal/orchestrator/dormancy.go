@@ -572,6 +572,37 @@ func detectDormancyCandidate(verifications []model.Verification, now time.Time, 
 	if minFailures <= 0 {
 		minFailures = 1
 	}
+
+	// Evaluate streaks independently per check_type so an auxiliary passing
+	// check (e.g. "coverage") cannot break a failing primary restore streak.
+	byType := make(map[string][]model.Verification)
+	order := make([]string, 0, 2)
+	for _, v := range verifications {
+		if _, seen := byType[v.CheckType]; !seen {
+			order = append(order, v.CheckType)
+		}
+		byType[v.CheckType] = append(byType[v.CheckType], v)
+	}
+
+	var best dormancyCandidate
+	found := false
+	for _, checkType := range order {
+		cand, ok := detectDormancyCandidateForType(byType[checkType], now, threshold, minFailures)
+		if !ok {
+			continue
+		}
+		if !found || cand.Since.Before(best.Since) {
+			best = cand
+			found = true
+		}
+	}
+	return best, found
+}
+
+func detectDormancyCandidateForType(verifications []model.Verification, now time.Time, threshold time.Duration, minFailures int) (dormancyCandidate, bool) {
+	if len(verifications) == 0 {
+		return dormancyCandidate{}, false
+	}
 	latest := verifications[0]
 	if !activeFailure(&latest) {
 		return dormancyCandidate{}, false

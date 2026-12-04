@@ -209,9 +209,20 @@ func (a *API) handleVerification(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !quarantined && !aborted && !pending && !environmental {
-		if err := a.db.UpdateWorkerVerificationState(workerID, payload.Passed, payload.Summary); err != nil {
-			respondError(w, r, http.StatusInternalServerError, err, "failed to update worker state")
-			return
+		shouldUpdateState := true
+		if payload.Passed {
+			if otherFailing, err := a.db.HasActiveFailingCheckType(workerID, verification.CheckType); err != nil {
+				respondError(w, r, http.StatusInternalServerError, err, "failed to inspect active verification check types")
+				return
+			} else if otherFailing {
+				shouldUpdateState = false
+			}
+		}
+		if shouldUpdateState {
+			if err := a.db.UpdateWorkerVerificationState(workerID, payload.Passed, payload.Summary); err != nil {
+				respondError(w, r, http.StatusInternalServerError, err, "failed to update worker state")
+				return
+			}
 		}
 	}
 
