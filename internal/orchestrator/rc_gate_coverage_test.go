@@ -30,8 +30,9 @@ func TestGateFleetsRunLTXCoverageCheckOnSingleDBWorkers(t *testing.T) {
 		}
 	}
 	for _, desired := range DefaultFleetForSource("main", testGateSoakSHA, testGateCandidateSHA).Workers {
-		if desired.Workload.LTXCoverageCheck {
-			t.Fatalf("%s outside a gate runs the ltx coverage check", desired.WorkerID)
+		want := desired.ProfileName == "sentinel-single"
+		if desired.Workload.LTXCoverageCheck != want {
+			t.Fatalf("%s ltx_coverage_check = %v, want %v", desired.WorkerID, desired.Workload.LTXCoverageCheck, want)
 		}
 	}
 }

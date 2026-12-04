@@ -50,7 +50,7 @@ fi
 git -C "$src_dir" fetch --quiet origin "$sha"
 git -C "$src_dir" checkout --quiet "$sha"
 
-if [ ! -x "$bin_dir/litestream" ] || [ ! -x "$bin_dir/litestream-test" ]; then
+if [ ! -x "$bin_dir/litestream" ] || [ ! -x "$bin_dir/litestream-test" ] || [ ! -x "$bin_dir/litestream-test-populate" ]; then
   (
     cd "$src_dir"
     go build \
@@ -60,6 +60,9 @@ if [ ! -x "$bin_dir/litestream" ] || [ ! -x "$bin_dir/litestream-test" ]; then
     CGO_CFLAGS="-DSQLITE_DEFAULT_WAL_AUTOCHECKPOINT=0" go build \
       -ldflags "-s -w -X 'main.Version=$sha'" \
       -o "$bin_dir/litestream-test" ./cmd/litestream-test
+    go build \
+      -ldflags "-s -w -X 'main.Version=$sha'" \
+      -o "$bin_dir/litestream-test-populate" ./cmd/litestream-test
   )
 fi
 
@@ -95,7 +98,7 @@ toolchain_metadata="${result_file%.jsonl}.buildinfo"
 {
   go version
   printf 'litestream_sha=%s\n' "$sha"
-  go version -m "$bin_dir/litestream" "$bin_dir/litestream-test"
+  go version -m "$bin_dir/litestream" "$bin_dir/litestream-test" "$bin_dir/litestream-test-populate"
 } >"$toolchain_metadata"
 
 run_host() {

@@ -90,6 +90,20 @@ func TestLargeDBShardRequiresMeasuredSize(t *testing.T) {
 	if !regexp.MustCompile(`check_args=\(-min-passed 3 -databases 1 -min-db-size-bytes 6000000000\)`).MatchString(shard) {
 		t.Fatal("large-db shard must require a measured source database of at least 6 GB")
 	}
+	if !strings.Contains(shard, "litestream-test-populate") {
+		t.Fatal("coverage-shard.sh must preflight litestream-test-populate")
+	}
+	workflow := string(readFile(t, coverageWorkflow))
+	for _, want := range []string{
+		"litestream-test-populate",
+		"internal/worker/populate*.go",
+		"issues: write",
+		"[coverage-matrix] Nightly soak coverage failure",
+	} {
+		if !strings.Contains(workflow, want) {
+			t.Errorf("coverage workflow missing %q", want)
+		}
+	}
 }
 
 func TestCoverageMatrixPinsEveryBackendVersion(t *testing.T) {
@@ -148,6 +162,9 @@ exec sleep 60
 	if err := os.WriteFile(worker, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(bin, "litestream-test-populate"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
 
 	tests := []struct {
 		name       string
@@ -171,6 +188,7 @@ exec sleep 60
 			out := t.TempDir()
 			cmd := exec.Command("bash", "scripts/coverage-shard.sh", "run", tt.shard)
 			cmd.Env = append(os.Environ(),
+				"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
 				"COVERAGE_OUT="+out,
 				"COVERAGE_DURATION=2",
 				"COVERAGE_SAMPLE_SECONDS=1",

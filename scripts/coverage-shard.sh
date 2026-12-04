@@ -153,6 +153,11 @@ sample_resources() {
   printf '{"fd":%s,"rss_kb":%s}\n' "${fd:-0}" "$rss" >>"$resources"
 }
 
+if ! command -v litestream-test-populate >/dev/null 2>&1; then
+  printf 'coverage-shard: missing required binary litestream-test-populate on PATH (needed so populate runs with SQLite WAL autocheckpoint enabled)\n' >&2
+  exit 1
+fi
+
 printf 'shard=%s backend=%s duration=%ss out=%s\n' "$shard" "$backend" "$duration" "$out"
 env "${env_args[@]}" "$worker" >"$log" 2>&1 &
 worker_pid=$!
