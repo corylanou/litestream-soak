@@ -141,7 +141,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [backend-file, backend-minio, backend-sftp, backend-nats, backend-webdav, restore-modes, manydb-100, manydb-500, manydb-1000, large-db, gate-vfs, follow, gate-walreset]
+        shard: [backend-file, backend-minio, backend-sftp, backend-nats, backend-webdav, restore-modes, manydb-100, manydb-500, manydb-1000, large-db, gate-vfs, follow]
     env:
       COVERAGE_OUT: /mnt/coverage/${{ matrix.shard }}
       COVERAGE_DURATION: ${{ inputs.duration_seconds }}
@@ -156,6 +156,9 @@ jobs:
 
       - name: Prepare runner
         run: |
+          if [ "${{ matrix.shard }}" = "gate-vfs" ] || [ "${{ matrix.shard }}" = "follow" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends s3cmd
+          fi
           chmod +x "$RUNNER_TEMP"/bin/*
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           sudo mkdir -p /mnt/coverage

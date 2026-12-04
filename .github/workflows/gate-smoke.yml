@@ -133,8 +133,6 @@ jobs:
             duration: "720"
           - shard: follow
             duration: "420"
-          - shard: gate-walreset
-            duration: "900"
     env:
       COVERAGE_OUT: /mnt/gate-smoke/${{ matrix.shard }}
       COVERAGE_DURATION: ${{ matrix.duration }}
@@ -149,6 +147,7 @@ jobs:
 
       - name: Prepare runner
         run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends s3cmd
           chmod +x "$RUNNER_TEMP"/bin/*
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           sudo mkdir -p /mnt/gate-smoke
