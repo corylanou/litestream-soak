@@ -81,6 +81,16 @@ jobs:
             fi
             GOTOOLCHAIN="$toolchain" CGO_CFLAGS=-DSQLITE_DEFAULT_WAL_AUTOCHECKPOINT=0 go -C "$src" build \
               -ldflags "-s -w -X main.Version=$revision" -o "$RUNNER_TEMP/bin/$command_name" "./cmd/$command_name"
+            if [ "$role" = candidate ]; then
+              GOTOOLCHAIN="$toolchain" CGO_ENABLED=1 go -C "$src" build \
+                -tags vfs,SQLITE3VFS_LOADABLE_EXT \
+                -buildmode=c-archive \
+                -o "$RUNNER_TEMP/litestream-vfs.a" ./cmd/litestream-vfs
+              cp "$RUNNER_TEMP/litestream-vfs.h" "$src/src/litestream-vfs.h"
+              gcc -DSQLITE3VFS_LOADABLE_EXT -fPIC -shared \
+                -o "$RUNNER_TEMP/bin/litestream-vfs.so" \
+                "$src/src/litestream-vfs.c" "$RUNNER_TEMP/litestream-vfs.a" -lpthread -ldl -lm
+            fi
             if [ "$role" = workload ]; then
               GOTOOLCHAIN="$toolchain" go -C "$src" build \
                 -ldflags "-s -w -X main.Version=$revision" -o "$RUNNER_TEMP/bin/litestream-test-populate" "./cmd/litestream-test"
@@ -88,6 +98,8 @@ jobs:
           done
           "$RUNNER_TEMP/bin/litestream" version
           test -x "$RUNNER_TEMP/bin/litestream-test-populate"
+          test -f "$RUNNER_TEMP/bin/litestream-vfs.so"
+          sqlite3 :memory: ".load $RUNNER_TEMP/bin/litestream-vfs.so" "SELECT 'vfs extension loads'"
 
       - name: Build soak worker and coverage checker
         run: |
@@ -129,7 +141,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [backend-file, backend-minio, backend-sftp, backend-nats, backend-webdav, restore-modes, manydb-100, manydb-500, manydb-1000, large-db]
+        shard: [backend-file, backend-minio, backend-sftp, backend-nats, backend-webdav, restore-modes, manydb-100, manydb-500, manydb-1000, large-db, gate-vfs, follow]
     env:
       COVERAGE_OUT: /mnt/coverage/${{ matrix.shard }}
       COVERAGE_DURATION: ${{ inputs.duration_seconds }}
@@ -144,6 +156,9 @@ jobs:
 
       - name: Prepare runner
         run: |
+          if [ "${{ matrix.shard }}" = "gate-vfs" ] || [ "${{ matrix.shard }}" = "follow" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends s3cmd
+          fi
           chmod +x "$RUNNER_TEMP"/bin/*
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           sudo mkdir -p /mnt/coverage

@@ -637,6 +637,70 @@ func GateFleetForSource(source, gitSHA, litestreamSHA string) FleetSpec {
 	return FleetSpec{Workers: withMeteringWindowObserveProxy(workers)}
 }
 
+// GateProfileEnv returns the worker workload environment variables derived from
+// the real gate fleet definition for profile, excluding Fly/control-plane
+// deployment keys so local coverage and PR smoke shards stay in sync with
+// production gate definitions.
+func GateProfileEnv(profile string) (map[string]string, error) {
+	profile = strings.TrimSpace(profile)
+	if profile == "" {
+		return nil, fmt.Errorf("gate profile is required")
+	}
+	sources := []string{
+		"rc-00000000",
+		"up-00000000",
+		"up-nol9-00000000",
+	}
+	mgr := &Manager{}
+	for _, source := range sources {
+		for _, desired := range GateFleetForSource(source, "smoke", "smoke").Workers {
+			if desired.ProfileName != profile {
+				continue
+			}
+			cfg := normalizeWorkloadConfig(desired.Workload)
+			env := mgr.workerEnv(model.Worker{
+				ID:          desired.WorkerID,
+				Name:        desired.Name,
+				Source:      desired.Source,
+				ProfileName: desired.ProfileName,
+			}, cfg)
+			for _, strip := range []string{
+				"CONTROL_BASE_URL",
+				"SOAK_WORKER_TOKEN",
+				"REPLICA_TYPE",
+				"REPLICA_BACKEND",
+				"S3_BUCKET",
+				"S3_PATH",
+				"S3_ENDPOINT",
+				"WORKER_ID",
+				"WORKER_NAME",
+				"SOURCE",
+				"GIT_SHA",
+				"LITESTREAM_SHA",
+				"PROFILE",
+				"LITESTREAM_ACCESS_KEY_ID",
+				"LITESTREAM_SECRET_ACCESS_KEY",
+				"AWS_REGION",
+				"AWS_ENDPOINT_URL_S3",
+				"BUCKET_NAME",
+				"REPLICA_URL",
+				"REPLICA_BUCKET",
+				"REPLICA_ACCESS_KEY_ID",
+				"REPLICA_SECRET_ACCESS_KEY",
+			} {
+				delete(env, strip)
+			}
+			for k, v := range env {
+				if strings.TrimSpace(v) == "" {
+					delete(env, k)
+				}
+			}
+			return env, nil
+		}
+	}
+	return nil, fmt.Errorf("unknown gate profile %q", profile)
+}
+
 func rcGateWorkers() []DesiredWorker {
 	return []DesiredWorker{
 		{

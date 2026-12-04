@@ -188,3 +188,37 @@ func TestCheckShardsRequiresEveryShardPassed(t *testing.T) {
 		t.Fatal("CheckShards() with no expected shards must fail")
 	}
 }
+
+func TestCheckTypeRequirementsAndAllowedFailures(t *testing.T) {
+	t.Parallel()
+
+	results := strings.Join([]string{
+		`{"backend":"minio","databases":1,"result":{"Passed":true,"Status":"passed","CheckType":"integrity"}}`,
+		`{"backend":"minio","databases":1,"result":{"Passed":true,"Status":"passed","CheckType":"coverage"}}`,
+		`{"backend":"minio","databases":1,"result":{"Passed":false,"Status":"failed","CheckType":"walreset","ErrorMessage":"known #1540"}}`,
+	}, "\n")
+
+	summary, err := Check(Input{Results: strings.NewReader(results)}, Requirements{
+		Backend:                   "minio",
+		MinPassed:                 2,
+		Databases:                 1,
+		RequireCheckTypes:         []string{"coverage"},
+		RequireRecordedCheckTypes: []string{"walreset"},
+		AllowFailedCheckTypes:     []string{"walreset"},
+	})
+	if err != nil {
+		t.Fatalf("Check() unexpected error = %v", err)
+	}
+	if summary.AllowedFailed != 1 || summary.Failed != 0 || summary.CheckTypesRecorded["walreset"] != 1 {
+		t.Fatalf("unexpected summary = %+v", summary)
+	}
+
+	if _, err := Check(Input{Results: strings.NewReader(results)}, Requirements{
+		Backend:           "minio",
+		MinPassed:         2,
+		Databases:         1,
+		RequireCheckTypes: []string{"vfs"},
+	}); err == nil || !strings.Contains(err.Error(), "check type vfs never passed") {
+		t.Fatalf("Check() error = %v, want missing vfs check type", err)
+	}
+}

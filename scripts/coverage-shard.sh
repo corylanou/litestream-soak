@@ -12,6 +12,8 @@ shards=(
   manydb-500
   manydb-1000
   large-db
+  gate-vfs
+  follow
 )
 
 usage() {
@@ -93,6 +95,52 @@ case "$shard" in
     duration=9000
     shard_env+=("INITIAL_SIZE=6GB" "SNAPSHOT_INTERVAL=1h" "VERIFY_INTERVAL=20m" "VERIFY_SYNC_TIMEOUT=60m" "WRITE_RATE=10")
     check_args=(-min-passed 3 -databases 1 -min-db-size-bytes 6000000000)
+    ;;
+  gate-vfs|gate-walreset)
+    backend=minio
+    duration=1200
+    gate_env_out="$("$checker" gate-env -profile "$shard")"
+    while IFS= read -r kv; do
+      [ -n "$kv" ] && shard_env+=("$kv")
+    done <<<"$gate_env_out"
+    shard_env+=(
+      "REPLICA_URL=${COVERAGE_MINIO_URL:-http://127.0.0.1:9000}"
+      "REPLICA_BUCKET=${COVERAGE_MINIO_BUCKET:-litestream-soak}"
+      "REPLICA_ACCESS_KEY_ID=${COVERAGE_MINIO_ACCESS_KEY:-}"
+      "REPLICA_SECRET_ACCESS_KEY=${COVERAGE_MINIO_SECRET_KEY:-}"
+      "AWS_ACCESS_KEY_ID=${COVERAGE_MINIO_ACCESS_KEY:-}"
+      "AWS_SECRET_ACCESS_KEY=${COVERAGE_MINIO_SECRET_KEY:-}"
+      "VERIFY_INTERVAL=${COVERAGE_VERIFY_INTERVAL:-2m}"
+    )
+    if [ "$shard" = "gate-vfs" ]; then
+      vfs_ext="${LITESTREAM_VFS_EXTENSION:-${RUNNER_TEMP:-/tmp}/bin/litestream-vfs.so}"
+      if [ ! -f "$vfs_ext" ]; then
+        printf 'coverage-shard: missing litestream-vfs.so at %s for gate-vfs\n' "$vfs_ext" >&2
+        exit 1
+      fi
+      shard_env+=("LITESTREAM_VFS_EXTENSION=$vfs_ext")
+      check_args=(-min-passed 2 -databases 1 -require-check-types vfs,coverage)
+    else
+      shard_env+=("WAL_RESET_CYCLE_PAUSE=${WAL_RESET_CYCLE_PAUSE:-30s}")
+      check_args=(-min-passed 2 -databases 1 -require-check-types coverage -require-recorded-check-types walreset -allow-failed-check-types walreset)
+    fi
+    ;;
+  follow)
+    backend=minio
+    duration=900
+    shard_env+=(
+      "REPLICA_URL=${COVERAGE_MINIO_URL:-http://127.0.0.1:9000}"
+      "REPLICA_BUCKET=${COVERAGE_MINIO_BUCKET:-litestream-soak}"
+      "REPLICA_ACCESS_KEY_ID=${COVERAGE_MINIO_ACCESS_KEY:-}"
+      "REPLICA_SECRET_ACCESS_KEY=${COVERAGE_MINIO_SECRET_KEY:-}"
+      "AWS_ACCESS_KEY_ID=${COVERAGE_MINIO_ACCESS_KEY:-}"
+      "AWS_SECRET_ACCESS_KEY=${COVERAGE_MINIO_SECRET_KEY:-}"
+      "FOLLOW_CHECK=true"
+      "LTX_COVERAGE_CHECK=true"
+      "SNAPSHOT_INTERVAL=1m"
+      "VERIFY_INTERVAL=${COVERAGE_VERIFY_INTERVAL:-1m}"
+    )
+    check_args=(-min-passed 3 -databases 1 -require-check-types follow,coverage)
     ;;
   *)
     printf 'unknown shard: %s\n' "$shard" >&2
