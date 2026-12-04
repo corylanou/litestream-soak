@@ -101,7 +101,7 @@ stop_all() {
 case "$action" in
   start)
     case "$shard" in
-      backend-minio) start_minio ;;
+      backend-minio|gate-vfs|follow|gate-walreset) start_minio ;;
       backend-sftp) start_sftp ;;
       backend-nats) start_nats ;;
       backend-webdav) start_webdav ;;

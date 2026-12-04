@@ -12,14 +12,17 @@ import (
 )
 
 type Requirements struct {
-	Backend            string
-	MinPassed          int
-	Databases          int
-	RestoreModes       []string
-	LogPatterns        map[string]int
-	MinResourceSamples int
-	CountBatches       bool
-	MinDBSizeBytes     int64
+	Backend                   string
+	MinPassed                 int
+	Databases                 int
+	RestoreModes              []string
+	RequireCheckTypes         []string
+	RequireRecordedCheckTypes []string
+	AllowFailedCheckTypes     []string
+	LogPatterns               map[string]int
+	MinResourceSamples        int
+	CountBatches              bool
+	MinDBSizeBytes            int64
 }
 
 type Input struct {
@@ -29,15 +32,18 @@ type Input struct {
 }
 
 type Summary struct {
-	Passed          int            `json:"passed"`
-	Failed          int            `json:"failed"`
-	Batches         int            `json:"batches,omitempty"`
-	Aborted         int            `json:"aborted"`
-	RestoreModes    map[string]int `json:"restore_modes,omitempty"`
-	ResourceSamples int            `json:"resource_samples"`
-	MaxFD           int            `json:"max_fd"`
-	MaxRSSKB        int64          `json:"max_rss_kb"`
-	MinDBSizeBytes  int64          `json:"min_db_size_bytes,omitempty"`
+	Passed             int            `json:"passed"`
+	Failed             int            `json:"failed"`
+	AllowedFailed      int            `json:"allowed_failed,omitempty"`
+	Batches            int            `json:"batches,omitempty"`
+	Aborted            int            `json:"aborted"`
+	RestoreModes       map[string]int `json:"restore_modes,omitempty"`
+	CheckTypesPassed   map[string]int `json:"check_types_passed,omitempty"`
+	CheckTypesRecorded map[string]int `json:"check_types_recorded,omitempty"`
+	ResourceSamples    int            `json:"resource_samples"`
+	MaxFD              int            `json:"max_fd"`
+	MaxRSSKB           int64          `json:"max_rss_kb"`
+	MinDBSizeBytes     int64          `json:"min_db_size_bytes,omitempty"`
 }
 
 type ShardReport struct {
@@ -53,6 +59,7 @@ type resultRecord struct {
 	Result    struct {
 		Passed       bool
 		Status       string
+		CheckType    string
 		ErrorMessage string
 		RestoreMode  *string
 		DBSizeBytes  int64
@@ -65,7 +72,17 @@ type resourceSample struct {
 }
 
 func Check(input Input, req Requirements) (Summary, error) {
-	summary := Summary{RestoreModes: map[string]int{}}
+	summary := Summary{
+		RestoreModes:       map[string]int{},
+		CheckTypesPassed:   map[string]int{},
+		CheckTypesRecorded: map[string]int{},
+	}
+	allowFailed := make(map[string]bool, len(req.AllowFailedCheckTypes))
+	for _, ct := range req.AllowFailedCheckTypes {
+		if trimmed := strings.TrimSpace(ct); trimmed != "" {
+			allowFailed[trimmed] = true
+		}
+	}
 	var problems []error
 	modeReported := false
 	undersized := 0
@@ -91,9 +108,14 @@ func Check(input Input, req Requirements) (Summary, error) {
 		if record.Result.RestoreMode != nil {
 			modeReported = true
 		}
+		checkType := strings.TrimSpace(record.Result.CheckType)
 		switch {
 		case record.Result.Passed:
 			summary.Passed++
+			if checkType != "" {
+				summary.CheckTypesPassed[checkType]++
+				summary.CheckTypesRecorded[checkType]++
+			}
 			if summary.Passed == 1 || record.Result.DBSizeBytes < summary.MinDBSizeBytes {
 				summary.MinDBSizeBytes = record.Result.DBSizeBytes
 			}
@@ -107,8 +129,16 @@ func Check(input Input, req Requirements) (Summary, error) {
 			summary.Batches++
 		case record.Result.Status == "aborted" || record.Result.Status == "pending":
 			summary.Aborted++
+		case allowFailed[checkType]:
+			summary.AllowedFailed++
+			if checkType != "" {
+				summary.CheckTypesRecorded[checkType]++
+			}
 		default:
 			summary.Failed++
+			if checkType != "" {
+				summary.CheckTypesRecorded[checkType]++
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -135,6 +165,16 @@ func Check(input Input, req Requirements) (Summary, error) {
 					problems = append(problems, fmt.Errorf("restore mode %s never passed", mode))
 				}
 			}
+		}
+	}
+	for _, ct := range req.RequireCheckTypes {
+		if ct = strings.TrimSpace(ct); ct != "" && summary.CheckTypesPassed[ct] == 0 {
+			problems = append(problems, fmt.Errorf("check type %s never passed", ct))
+		}
+	}
+	for _, ct := range req.RequireRecordedCheckTypes {
+		if ct = strings.TrimSpace(ct); ct != "" && summary.CheckTypesRecorded[ct] == 0 {
+			problems = append(problems, fmt.Errorf("check type %s was never recorded", ct))
 		}
 	}
 	for pattern, want := range req.LogPatterns {

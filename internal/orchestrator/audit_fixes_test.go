@@ -476,3 +476,30 @@ func TestAuxiliaryCoveragePassPreservesPrimaryFailureHealthDormancyAndAlertDedup
 		t.Fatal("shouldAlertVerificationFailure() = true for repeated identical integrity failure after interleaved coverage pass, want false")
 	}
 }
+
+func TestGateProfileEnvDerivesFromRealGateSpec(t *testing.T) {
+	t.Parallel()
+
+	vfsEnv, err := GateProfileEnv("gate-vfs")
+	if err != nil {
+		t.Fatalf("GateProfileEnv(gate-vfs) error = %v", err)
+	}
+	if vfsEnv["VFS_READER_CHECK"] != "true" || vfsEnv["LTX_COVERAGE_CHECK"] != "true" {
+		t.Fatalf("gate-vfs env missing expected flags: %+v", vfsEnv)
+	}
+	if _, leaked := vfsEnv["CONTROL_BASE_URL"]; leaked {
+		t.Fatal("gate-vfs env must strip Fly/control-plane keys")
+	}
+
+	walEnv, err := GateProfileEnv("gate-walreset")
+	if err != nil {
+		t.Fatalf("GateProfileEnv(gate-walreset) error = %v", err)
+	}
+	if walEnv["WAL_RESET_CHECK"] != "true" || walEnv["SNAPSHOT_INTERVAL"] != "8760h" {
+		t.Fatalf("gate-walreset env missing expected flags: %+v", walEnv)
+	}
+
+	if _, err := GateProfileEnv("nonexistent-gate"); err == nil {
+		t.Fatal("GateProfileEnv(nonexistent-gate) = nil, want error")
+	}
+}

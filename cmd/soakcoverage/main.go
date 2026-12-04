@@ -8,10 +8,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/corylanou/litestream-soak/internal/coverage"
+	"github.com/corylanou/litestream-soak/internal/orchestrator"
 )
 
 type logPatterns map[string]int
@@ -40,13 +42,15 @@ func main() {
 
 func run(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: soakcoverage check|shards [flags]")
+		return errors.New("usage: soakcoverage check|shards|gate-env [flags]")
 	}
 	switch args[0] {
 	case "check":
 		return runCheck(args[1:], stdout)
 	case "shards":
 		return runShards(args[1:])
+	case "gate-env":
+		return runGateEnv(args[1:], stdout)
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
@@ -63,6 +67,9 @@ func runCheck(args []string, stdout io.Writer) error {
 	minPassed := fs.Int("min-passed", 1, "minimum passed verification cycles")
 	databases := fs.Int("databases", 0, "expected database count")
 	restoreModes := fs.String("restore-modes", "", "comma-separated restore modes that must pass")
+	requireCheckTypes := fs.String("require-check-types", "", "comma-separated check types that must pass")
+	requireRecordedCheckTypes := fs.String("require-recorded-check-types", "", "comma-separated check types that must be recorded")
+	allowFailedCheckTypes := fs.String("allow-failed-check-types", "", "comma-separated check types whose failures do not fail the shard")
 	minResources := fs.Int("min-resource-samples", 0, "minimum resource samples")
 	minDBSize := fs.Int64("min-db-size-bytes", 0, "minimum measured source database size for every passed cycle")
 	countBatches := fs.Bool("count-batches", false, "count error-free many-db pending batches as verified cycles")
@@ -86,6 +93,15 @@ func runCheck(args []string, stdout io.Writer) error {
 	}
 	if *restoreModes != "" {
 		req.RestoreModes = strings.Split(*restoreModes, ",")
+	}
+	if *requireCheckTypes != "" {
+		req.RequireCheckTypes = strings.Split(*requireCheckTypes, ",")
+	}
+	if *requireRecordedCheckTypes != "" {
+		req.RequireRecordedCheckTypes = strings.Split(*requireRecordedCheckTypes, ",")
+	}
+	if *allowFailedCheckTypes != "" {
+		req.AllowFailedCheckTypes = strings.Split(*allowFailedCheckTypes, ",")
 	}
 
 	summary, err := check(*resultsPath, *logPath, *resourcesPath, req)
@@ -148,4 +164,27 @@ func runShards(args []string) error {
 	}
 	expected := strings.FieldsFunc(*expect, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' })
 	return coverage.CheckShards(*dir, expected)
+}
+
+func runGateEnv(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("gate-env", flag.ContinueOnError)
+	profile := fs.String("profile", "", "gate profile name (e.g. gate-vfs, gate-walreset)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	env, err := orchestrator.GateProfileEnv(*profile)
+	if err != nil {
+		return err
+	}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if _, err := fmt.Fprintf(stdout, "%s=%s\n", k, env[k]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
