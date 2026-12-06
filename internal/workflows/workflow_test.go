@@ -781,7 +781,7 @@ func TestDeployMainPublishesComponentEvidence(t *testing.T) {
 func TestDeployMainSerializesAllMainWriters(t *testing.T) {
 	t.Parallel()
 	main := readWorkflow(t, "deploy-main.yml")
-	for _, required := range []string{"cancel-in-progress: false", "ref: main", "target_sha: ${{ steps.target.outputs.sha }}", "main-deployment-checkpoint-v1-", "flyctl machine list", "actions/upload-artifact@v4"} {
+	for _, required := range []string{"cancel-in-progress: false", "ref: main", "target_sha: ${{ steps.target.outputs.sha }}", "main-deployment-checkpoint-v1-", "flyctl machine list", "actions/upload-artifact@v5"} {
 		if !strings.Contains(main, required) {
 			t.Fatalf("missing serialized deployment contract %q", required)
 		}
