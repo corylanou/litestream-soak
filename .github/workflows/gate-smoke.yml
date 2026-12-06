@@ -97,7 +97,7 @@ jobs:
           sqlite3 :memory: ".load $RUNNER_TEMP/bin/litestream-vfs.so" "SELECT 'vfs extension loads'"
 
       - name: Restore cached MinIO and mc binaries
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/soak-minio
           key: ${{ runner.os }}-minio-${{ env.MINIO_COMMIT }}-mc-${{ env.MC_COMMIT }}-${{ hashFiles('go.mod') }}
@@ -114,7 +114,7 @@ jobs:
           fi
           cp "$cache_dir/minio" "$cache_dir/mc" "$RUNNER_TEMP/bin/"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: gate-smoke-bin
           path: ${{ runner.temp }}/bin/
@@ -140,7 +140,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           name: gate-smoke-bin
           path: ${{ runner.temp }}/bin
@@ -163,7 +163,7 @@ jobs:
         if: always()
         run: scripts/coverage-backend.sh stop "${{ matrix.shard }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: failure()
         with:
           name: gate-smoke-${{ matrix.shard }}-logs

@@ -161,6 +161,105 @@ func TestPprofCapturerCapturesMemStatsAsText(t *testing.T) {
 	}
 }
 
+func TestPprofCapturerExtractsMemStatsFromOversizedHeapDebug(t *testing.T) {
+	dir := t.TempDir()
+	socketPath := filepath.Join("/tmp", fmt.Sprintf("litestream-soak-memstats-large-%d.sock", time.Now().UnixNano()))
+	t.Cleanup(func() { _ = os.Remove(socketPath) })
+
+	// Emit >8 MiB of text allocation stacks before the # runtime.MemStats footer
+	// to mirror long-running workers where heap?debug=1 exceeds pprofMaxCaptureBytes.
+	stackLine := "1: 1024 [10: 10240] @ 0x401234 0x405678 0x409abc\n#\t0x401234\tgithub.com/benbjohnson/litestream.(*DB).Sync+0x42\t/src/db.go:100\n\n"
+	repeatCount := (pprofMaxCaptureBytes / len(stackLine)) + 256
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/heap", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("debug") != "1" {
+			_, _ = io.WriteString(w, "binary-heap-profile")
+			return
+		}
+		_, _ = io.WriteString(w, "heap profile: 1: 1024 [10: 10240]\n")
+		for range repeatCount {
+			_, _ = io.WriteString(w, stackLine)
+		}
+		// Intentionally omit trailing newline on the final line to test EOF flush.
+		_, _ = io.WriteString(w, "# runtime.MemStats\n# StackInuse = 5668864\n# HeapInuse = 12345678")
+	})
+	startTestUnixServer(t, socketPath, mux)
+
+	cfg := DefaultConfig()
+	cfg.DataDir = dir
+	cfg.SocketPath = socketPath
+
+	newPprofCapturer(&cfg).captureEndpoint(context.Background(), "hourly", "memstats", "heap?debug=1", 5*time.Second)
+
+	files, err := filepath.Glob(filepath.Join(dir, "profiles", "*_hourly_memstats.txt"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected 1 memstats.txt capture, got files=%v err=%v", files, err)
+	}
+	body, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatalf("read memstats capture: %v", err)
+	}
+	if !strings.HasPrefix(string(body), "# runtime.MemStats\n") {
+		t.Fatalf("expected memstats capture to start with marker, got: %q", body)
+	}
+	if !strings.Contains(string(body), "# StackInuse = 5668864") || !strings.Contains(string(body), "# HeapInuse = 12345678") {
+		t.Fatalf("memstats capture missing expected fields, got: %q", body)
+	}
+	if strings.Contains(string(body), "(*DB).Sync") {
+		t.Fatalf("memstats capture unexpectedly retained heap stack prefix")
+	}
+	metaBytes, err := os.ReadFile(files[0] + ".json")
+	if err != nil {
+		t.Fatalf("read memstats manifest: %v", err)
+	}
+	var record profileRecord
+	if err := json.Unmarshal(metaBytes, &record); err != nil {
+		t.Fatalf("unmarshal memstats manifest: %v", err)
+	}
+	if record.Status != "available" || record.Error != "" {
+		t.Fatalf("memstats record = %+v, want status=available error=''", record)
+	}
+}
+
+func TestPprofCapturerRejectsMemStatsWithoutMarker(t *testing.T) {
+	dir := t.TempDir()
+	socketPath := filepath.Join("/tmp", fmt.Sprintf("litestream-soak-memstats-nomarker-%d.sock", time.Now().UnixNano()))
+	t.Cleanup(func() { _ = os.Remove(socketPath) })
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/heap", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "heap profile: 0: 0 [0: 0]\n")
+	})
+	startTestUnixServer(t, socketPath, mux)
+
+	cfg := DefaultConfig()
+	cfg.DataDir = dir
+	cfg.SocketPath = socketPath
+
+	newPprofCapturer(&cfg).captureEndpoint(context.Background(), "hourly", "memstats", "heap?debug=1", 5*time.Second)
+
+	files, _ := filepath.Glob(filepath.Join(dir, "profiles", "*_hourly_memstats.txt"))
+	if len(files) != 0 {
+		t.Fatalf("expected memstats without marker to be discarded, got %v", files)
+	}
+	metas, _ := filepath.Glob(filepath.Join(dir, "profiles", "*_hourly_memstats.txt.json"))
+	if len(metas) != 1 {
+		t.Fatalf("expected 1 manifest record, got %v", metas)
+	}
+	metaBytes, err := os.ReadFile(metas[0])
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	var record profileRecord
+	if err := json.Unmarshal(metaBytes, &record); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	if !strings.Contains(record.Error, "missing # runtime.MemStats") {
+		t.Fatalf("expected missing marker error, got %+v", record)
+	}
+}
+
 func TestPprofCapturerPrunesOldLocalProfiles(t *testing.T) {
 	cfg := DefaultConfig()
 	capturer := newPprofCapturer(&cfg)
@@ -359,7 +458,13 @@ func TestPprofRetainsFailedUploadAndRetries(t *testing.T) {
 	cfg.ReplicaType = "s3"
 	cfg.S3Bucket, cfg.S3AccessKey, cfg.S3SecretKey = "bucket", "key", "secret"
 	cfg.SocketPath = filepath.Join("/tmp", fmt.Sprintf("pprof-%d.sock", time.Now().UnixNano()))
-	startTestUnixServer(t, cfg.SocketPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "evidence") }))
+	startTestUnixServer(t, cfg.SocketPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/debug/pprof/heap" && r.URL.Query().Get("debug") == "1" {
+			_, _ = io.WriteString(w, "# runtime.MemStats\n# StackInuse = 1\n")
+			return
+		}
+		_, _ = io.WriteString(w, "evidence")
+	}))
 	dir := t.TempDir()
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 	executable := filepath.Join(dir, "s3cmd")
@@ -458,7 +563,13 @@ func TestPprofCleanupAdmitsCaptureWhenUploadedManifestsFillDirectory(t *testing.
 	cfg.DataDir = t.TempDir()
 	cfg.ReplicaType = "s3"
 	cfg.SocketPath = filepath.Join("/tmp", fmt.Sprintf("pprof-%d.sock", time.Now().UnixNano()))
-	startTestUnixServer(t, cfg.SocketPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "evidence") }))
+	startTestUnixServer(t, cfg.SocketPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/debug/pprof/heap" && r.URL.Query().Get("debug") == "1" {
+			_, _ = io.WriteString(w, "# runtime.MemStats\n# StackInuse = 1\n")
+			return
+		}
+		_, _ = io.WriteString(w, "evidence")
+	}))
 	dir := filepath.Join(cfg.DataDir, "profiles")
 	fillProfileDirectory(t, dir, "uploaded")
 	c := newPprofCapturer(&cfg)
@@ -671,7 +782,13 @@ func TestPprofLifecycleWritesFinalEvidence(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.DataDir = t.TempDir()
 	cfg.SocketPath = filepath.Join("/tmp", fmt.Sprintf("pprof-%d.sock", time.Now().UnixNano()))
-	startTestUnixServer(t, cfg.SocketPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "evidence") }))
+	startTestUnixServer(t, cfg.SocketPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/debug/pprof/heap" && r.URL.Query().Get("debug") == "1" {
+			_, _ = io.WriteString(w, "# runtime.MemStats\n# StackInuse = 1\n")
+			return
+		}
+		_, _ = io.WriteString(w, "evidence")
+	}))
 	runner := NewRunner(cfg)
 	stop := runner.startProfileCapture(context.Background())
 	stop()
@@ -797,7 +914,13 @@ func TestPprofShutdownDeliversFinalArtifacts(t *testing.T) {
 	cfg.ReplicaType = "s3"
 	cfg.S3Bucket, cfg.S3AccessKey, cfg.S3SecretKey = "bucket", "key", "secret"
 	cfg.SocketPath = filepath.Join("/tmp", fmt.Sprintf("pprof-%d.sock", time.Now().UnixNano()))
-	startTestUnixServer(t, cfg.SocketPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "evidence") }))
+	startTestUnixServer(t, cfg.SocketPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/debug/pprof/heap" && r.URL.Query().Get("debug") == "1" {
+			_, _ = io.WriteString(w, "# runtime.MemStats\n# StackInuse = 1\n")
+			return
+		}
+		_, _ = io.WriteString(w, "evidence")
+	}))
 	dir := t.TempDir()
 	remote := t.TempDir()
 	t.Setenv("PROFILE_REMOTE", remote)
@@ -836,7 +959,13 @@ func TestPprofShutdownBoundsSlowUpload(t *testing.T) {
 	cfg.ReplicaType = "s3"
 	cfg.S3Bucket, cfg.S3AccessKey, cfg.S3SecretKey = "bucket", "key", "secret"
 	cfg.SocketPath = filepath.Join("/tmp", fmt.Sprintf("pprof-%d.sock", time.Now().UnixNano()))
-	startTestUnixServer(t, cfg.SocketPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "evidence") }))
+	startTestUnixServer(t, cfg.SocketPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/debug/pprof/heap" && r.URL.Query().Get("debug") == "1" {
+			_, _ = io.WriteString(w, "# runtime.MemStats\n# StackInuse = 1\n")
+			return
+		}
+		_, _ = io.WriteString(w, "evidence")
+	}))
 	dir := t.TempDir()
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 	if err := os.WriteFile(filepath.Join(dir, "s3cmd"), []byte("#!/bin/sh\nexec sleep 30\n"), 0700); err != nil {

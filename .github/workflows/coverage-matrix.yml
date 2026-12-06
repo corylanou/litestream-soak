@@ -108,7 +108,7 @@ jobs:
 
       - name: Restore cached MinIO and mc binaries
         id: minio-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/soak-minio
           key: ${{ runner.os }}-minio-${{ env.MINIO_COMMIT }}-mc-${{ env.MC_COMMIT }}-${{ hashFiles('go.mod') }}
@@ -127,7 +127,7 @@ jobs:
           cp "$cache_dir/minio" "$cache_dir/mc" "$RUNNER_TEMP/bin/"
           go version -m "$RUNNER_TEMP/bin/minio" | head -n 3
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: coverage-bin
           path: ${{ runner.temp }}/bin/
@@ -149,7 +149,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           name: coverage-bin
           path: ${{ runner.temp }}/bin
@@ -175,7 +175,7 @@ jobs:
         if: always()
         run: scripts/coverage-backend.sh stop "${{ matrix.shard }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: always()
         with:
           name: coverage-${{ matrix.shard }}
@@ -186,7 +186,7 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: failure()
         with:
           name: coverage-${{ matrix.shard }}-logs
@@ -206,12 +206,12 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           name: coverage-bin
           path: ${{ runner.temp }}/bin
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           pattern: coverage-*
           path: ${{ runner.temp }}/reports
@@ -235,7 +235,7 @@ jobs:
           echo "status=$status" >> "$GITHUB_OUTPUT"
           exit "$status"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: always() && github.event_name == 'schedule'
         with:
           name: coverage-summary-text
@@ -252,7 +252,7 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           name: coverage-summary-text
           path: ${{ runner.temp }}

@@ -1,6 +1,8 @@
 package worker
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -24,6 +26,10 @@ const (
 	pprofLocalRetentionFiles = 96
 	// One baseline set is heap, allocs, goroutine, and memstats.
 	pprofBaselineRetentionFiles = 4
+	// heap?debug=1 emits full text allocation stacks before the # runtime.MemStats
+	// footer, which can exceed pprofMaxCaptureBytes on long-running workers even
+	// though binary heap/allocs profiles are captured separately.
+	pprofMemStatsMaxScanBytes = 64 << 20
 )
 
 type pprofCapturer struct {
@@ -220,7 +226,15 @@ func (c *pprofCapturer) captureEndpoint(ctx context.Context, label, name, endpoi
 		record.Error = err.Error()
 		return
 	}
-	n, copyErr := io.Copy(f, io.LimitReader(resp.Body, pprofMaxCaptureBytes+1))
+	var (
+		n       int64
+		copyErr error
+	)
+	if name == "memstats" {
+		n, copyErr = copyMemStatsCapture(f, resp.Body, pprofMemStatsMaxScanBytes, pprofMaxCaptureBytes)
+	} else {
+		n, copyErr = io.Copy(f, io.LimitReader(resp.Body, pprofMaxCaptureBytes+1))
+	}
 	closeErr := f.Close()
 	if copyErr != nil || closeErr != nil || n == 0 || n > pprofMaxCaptureBytes {
 		record.Error = fmt.Sprintf("incomplete capture: bytes=%d copy=%v close=%v", n, copyErr, closeErr)
@@ -230,6 +244,54 @@ func (c *pprofCapturer) captureEndpoint(ctx context.Context, label, name, endpoi
 		return
 	}
 	record.Status = "available"
+}
+
+var pprofMemStatsMarker = []byte("# runtime.MemStats")
+
+func copyMemStatsCapture(dst io.Writer, src io.Reader, maxScanBytes, maxWriteBytes int64) (int64, error) {
+	reader := bufio.NewReaderSize(io.LimitReader(src, maxScanBytes+1), 64*1024)
+	var (
+		scanned     int64
+		written     int64
+		found       bool
+		atLineStart = true
+	)
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		if len(chunk) > 0 {
+			scanned += int64(len(chunk))
+			if scanned > maxScanBytes {
+				return written, fmt.Errorf("memstats scan exceeded %d bytes", maxScanBytes)
+			}
+			if !found && atLineStart && bytes.HasPrefix(chunk, pprofMemStatsMarker) {
+				found = true
+			}
+			if found {
+				if written+int64(len(chunk)) > maxWriteBytes {
+					return written, fmt.Errorf("memstats section exceeded %d bytes", maxWriteBytes)
+				}
+				w, writeErr := dst.Write(chunk)
+				written += int64(w)
+				if writeErr != nil {
+					return written, writeErr
+				}
+			}
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			atLineStart = false
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			if !found {
+				return 0, errors.New("missing # runtime.MemStats section")
+			}
+			return written, nil
+		}
+		if err != nil {
+			return written, err
+		}
+		atLineStart = true
+	}
 }
 
 type pprofProfileFile struct {
