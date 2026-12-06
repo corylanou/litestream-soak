@@ -1,0 +1,129 @@
+name: fleet-hygiene
+
+on:
+  schedule:
+    - cron: "23 13 * * *"
+  workflow_dispatch:
+    inputs:
+      max_evidence_hold_age_seconds:
+        description: Maximum allowed evidence-hold age in seconds before alerting (default 7d)
+        default: "604800"
+        required: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: fleet-hygiene-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check control-plane fleet hygiene
+        id: check
+        env:
+          CONTROL_BASE_URL: ${{ vars.SOAK_CONTROL_BASE_URL }}
+          SOAK_BASIC_AUTH_USERNAME: ${{ secrets.SOAK_BASIC_AUTH_USERNAME }}
+          SOAK_BASIC_AUTH_PASSWORD: ${{ secrets.SOAK_BASIC_AUTH_PASSWORD }}
+          MAX_HOLD_AGE_SECONDS: ${{ inputs.max_evidence_hold_age_seconds || '604800' }}
+        run: |
+          set -euo pipefail
+          base_url="${CONTROL_BASE_URL%/}"
+          if [ -z "$base_url" ]; then
+            echo "SOAK_CONTROL_BASE_URL repository variable is not set" >&2
+            exit 1
+          fi
+
+          orphans_json=$(curl -fsS --max-time 30 \
+            --user "${SOAK_BASIC_AUTH_USERNAME}:${SOAK_BASIC_AUTH_PASSWORD}" \
+            "${base_url}/api/admin/replica-orphans")
+          metrics_txt=$(curl -fsS --max-time 30 \
+            --user "${SOAK_BASIC_AUTH_USERNAME}:${SOAK_BASIC_AUTH_PASSWORD}" \
+            "${base_url}/metrics")
+
+          orphan_count=$(printf '%s' "$orphans_json" | jq -r '.orphan_prefixes | length')
+          total_prefixes=$(printf '%s' "$orphans_json" | jq -r '.total_prefixes')
+          orphan_sample=$(printf '%s' "$orphans_json" | jq -r '.orphan_prefixes[0:10] | join(", ")')
+
+          extract_metric() {
+            local name="$1"
+            local val
+            val=$(printf '%s\n' "$metrics_txt" | awk -v m="$name" '$1 == m { print $2; exit }')
+            if [ -z "$val" ]; then
+              echo "missing"
+              return
+            fi
+            printf '%s' "$val"
+          }
+
+          missing_machines=$(extract_metric "soak_control_missing_fly_machine_workers")
+          hold_count=$(extract_metric "soak_control_evidence_hold_count")
+          hold_oldest_age=$(extract_metric "soak_control_evidence_hold_oldest_age_seconds")
+
+          findings=()
+          if [ "$orphan_count" -gt 0 ]; then
+            findings+=("S3 orphan replica prefixes: ${orphan_count} of ${total_prefixes} (sample: ${orphan_sample})")
+          fi
+          if [ "$missing_machines" = "missing" ]; then
+            findings+=("Metric soak_control_missing_fly_machine_workers missing from /metrics")
+          elif awk -v v="$missing_machines" 'BEGIN { exit !(v > 0) }'; then
+            findings+=("Degraded workers missing Fly machine: ${missing_machines}")
+          fi
+          if [ "$hold_oldest_age" = "missing" ]; then
+            findings+=("Metric soak_control_evidence_hold_oldest_age_seconds missing from /metrics")
+          elif awk -v v="$hold_oldest_age" -v lim="$MAX_HOLD_AGE_SECONDS" 'BEGIN { exit !(v > lim) }'; then
+            findings+=("Evidence hold older than ${MAX_HOLD_AGE_SECONDS}s: count=${hold_count}, oldest_age_seconds=${hold_oldest_age}")
+          fi
+
+          summary="orphan_prefixes=${orphan_count}/${total_prefixes}, missing_fly_machines=${missing_machines}, evidence_holds=${hold_count} (oldest=${hold_oldest_age}s)"
+          echo "Fleet hygiene summary: ${summary}"
+          echo "summary=${summary}" >> "$GITHUB_OUTPUT"
+
+          if [ "${#findings[@]}" -gt 0 ]; then
+            echo "status=alert" >> "$GITHUB_OUTPUT"
+            {
+              echo "findings<<EOF"
+              for item in "${findings[@]}"; do
+                echo "- ${item}"
+              done
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+            printf 'Hygiene findings:\n' >&2
+            printf ' - %s\n' "${findings[@]}" >&2
+          else
+            echo "status=ok" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Alert or resolve fleet-hygiene issue
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HYGIENE_STATUS: ${{ steps.check.outputs.status }}
+          HYGIENE_SUMMARY: ${{ steps.check.outputs.summary }}
+          HYGIENE_FINDINGS: ${{ steps.check.outputs.findings }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="[fleet-hygiene] Soak fleet hygiene alert"
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)
+          if [ "$HYGIENE_STATUS" != "ok" ]; then
+            # shellcheck disable=SC2016
+            body=$(printf 'Scheduled `fleet-hygiene` detected live soak fleet hygiene issues.\n\n%s\n\n- Summary: `%s`\n- Run: %s\n' "$HYGIENE_FINDINGS" "$HYGIENE_SUMMARY" "$RUN_URL")
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            fi
+          elif [ -n "$existing" ]; then
+            gh issue close "$existing" --repo "$GITHUB_REPOSITORY" --comment "Resolved: fleet hygiene is clean (${HYGIENE_SUMMARY}) (${RUN_URL})."
+          fi
+
+      - name: Fail job on hygiene findings
+        if: steps.check.outputs.status != 'ok'
+        run: |
+          echo "Fleet hygiene check failed: ${{ steps.check.outputs.summary }}" >&2
+          exit 1

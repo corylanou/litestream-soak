@@ -230,7 +230,7 @@ jobs:
           CANDIDATE_SHA: ${{ needs.resolve-request.outputs.candidate_sha }}
         run: bash scripts/test-compatibility.sh "$CANDIDATE_SHA"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: always()
         with:
           name: compatibility-upgrade-${{ needs.resolve-request.outputs.candidate_sha }}

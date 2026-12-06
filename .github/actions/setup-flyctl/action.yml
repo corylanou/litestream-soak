@@ -5,7 +5,7 @@ runs:
   steps:
     - name: Restore cached flyctl
       id: flyctl-cache
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: ~/.cache/soak-flyctl
         key: ${{ runner.os }}-flyctl-go1.26.11-${{ hashFiles('scripts/build-flyctl.sh') }}
