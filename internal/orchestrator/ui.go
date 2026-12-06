@@ -40,6 +40,7 @@ type homePageData struct {
 	Events                   []model.Event
 	Attention                []attentionItem
 	KPIs                     homeKPIs
+	Hygiene                  homeHygiene
 	ChartData                homeChartData
 }
 
@@ -47,6 +48,7 @@ type homeSummary struct {
 	TotalWorkers         int
 	HealthyWorkers       int
 	AttentionWorkers     int
+	StoppedWorkers       int
 	CompletedSuccess     bool
 	Retired              bool
 	ActiveVerifications  int
@@ -71,6 +73,7 @@ type homeWorker struct {
 	CurrentFailureSeverity        string
 	CurrentProbableSubsystem      string
 	CompletedSuccess              bool
+	CheckTypes                    []string
 	Ticks                         []model.VerificationTick
 }
 
@@ -245,25 +248,32 @@ func (a *API) buildHomePageData(r *http.Request) (homePageData, error) {
 			card.CurrentFailureSeverity = failureSeverityForCategory(card.CurrentFailureCategory)
 		}
 
+		card.CheckTypes = workerCheckTypes(card.Workload, card.LatestVerification)
+
 		if workerRowActive(card.Worker) {
 			// Retired rows are history, not fleet state: the healthy/attention
-			// tallies and worker counts cover the active fleet only.
+			// tallies, worker counts, and stalest heartbeat/runtime cover the
+			// active fleet only.
 			summary.TotalWorkers++
 			if homeWorkerNeedsAttention(card) {
 				summary.AttentionWorkers++
 			} else {
 				summary.HealthyWorkers++
 			}
+			if workerSummary.Worker.LastHeartbeatAt != nil && !workerSummary.Worker.LastHeartbeatAt.IsZero() {
+				summary.StalestHeartbeatAt = minTime(summary.StalestHeartbeatAt, *workerSummary.Worker.LastHeartbeatAt)
+			}
+			if workerSummary.Worker.LastRuntimeAt != nil && !workerSummary.Worker.LastRuntimeAt.IsZero() {
+				summary.StalestRuntimeAt = minTime(summary.StalestRuntimeAt, *workerSummary.Worker.LastRuntimeAt)
+			}
+		} else if card.Worker.Status == model.WorkerStopped && !card.CompletedSuccess {
+			summary.StoppedWorkers++
 		}
 		if workerSummary.ActiveVerification != nil {
 			summary.ActiveVerifications++
 		}
 		if workerSummary.Worker.LastHeartbeatAt != nil && !workerSummary.Worker.LastHeartbeatAt.IsZero() {
 			summary.LatestHeartbeatAt = maxTime(summary.LatestHeartbeatAt, *workerSummary.Worker.LastHeartbeatAt)
-			summary.StalestHeartbeatAt = minTime(summary.StalestHeartbeatAt, *workerSummary.Worker.LastHeartbeatAt)
-		}
-		if workerSummary.Worker.LastRuntimeAt != nil && !workerSummary.Worker.LastRuntimeAt.IsZero() {
-			summary.StalestRuntimeAt = minTime(summary.StalestRuntimeAt, *workerSummary.Worker.LastRuntimeAt)
 		}
 		if workerSummary.LastVerification != nil {
 			if observedAt, ok := verificationObservedAt(*workerSummary.LastVerification); ok {
@@ -352,6 +362,7 @@ func (a *API) buildHomePageData(r *http.Request) (homePageData, error) {
 	diagnosis := buildDiagnosisSnapshot(activeWorkerSummaries(summaries))
 
 	attention := buildAttentionItems(requestedSource, diagnosis, summary, workerCards, rollout, releaseComparison, comparisonPromptURL, comparisonJSONURL, failureContext)
+	hygiene := a.buildHomeHygiene(now)
 	kpis := buildHomeKPIs(summary, windowStats, previousStats, rollout, failureContext)
 	chartData := buildHomeChartData(requestedSource, chartFrom,
 		excludeEnvironmentalStats(filterStatsSince(sourceStats, chartFrom), failureContext),
@@ -382,6 +393,7 @@ func (a *API) buildHomePageData(r *http.Request) (homePageData, error) {
 		Events:                   events,
 		Attention:                attention,
 		KPIs:                     kpis,
+		Hygiene:                  hygiene,
 		ChartData:                chartData,
 	}, nil
 }

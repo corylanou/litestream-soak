@@ -736,3 +736,175 @@ func TestBuildHomePageDataEscalatesRampUpAfterDeadline(t *testing.T) {
 		t.Fatalf("FailureSeverity = %q, want bad", data.Spotlight.FailureSeverity)
 	}
 }
+
+func TestBuildHomePageDataIgnoresStoppedWorkersForStalestHeartbeat(t *testing.T) {
+	t.Parallel()
+
+	db := openTestDB(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	activeAt := now.Add(-30 * time.Second)
+	retiredAt := now.Add(-157 * 24 * time.Hour)
+
+	createTestWorker(t, db, model.Worker{
+		ID:            "worker-main-sentinel-single",
+		Name:          "worker-main-sentinel-single",
+		Status:        model.WorkerRunning,
+		Source:        "main",
+		GitSHA:        "ca2129073a379a30dee102108d6ecfdcbebdffab",
+		LitestreamSHA: "1da5cb222d3366f9c89063541171189aeeb8fd5d",
+		ProfileName:   "sentinel-single",
+		ProfileConfig: `{"verify_type":"integrity","ltx_coverage_check":true}`,
+	})
+	if err := db.UpdateWorkerHeartbeat("worker-main-sentinel-single"); err != nil {
+		t.Fatalf("UpdateWorkerHeartbeat(active) error = %v", err)
+	}
+	if err := db.UpdateWorkerRuntimeSnapshot("worker-main-sentinel-single", reporting.RuntimePayload{
+		LitestreamSnapshotHealthy: true,
+		SnapshotCollectedAt:       activeAt,
+	}); err != nil {
+		t.Fatalf("UpdateWorkerRuntimeSnapshot(active) error = %v", err)
+	}
+
+	createTestWorker(t, db, model.Worker{
+		ID:            "worker-main-retired",
+		Name:          "worker-main-retired",
+		Status:        model.WorkerStopped,
+		Source:        "main",
+		GitSHA:        "oldsha",
+		LitestreamSHA: "oldls",
+		ProfileName:   "high-volume",
+		ProfileConfig: `{"verify_type":"integrity"}`,
+	})
+	if err := db.UpdateWorkerRuntimeSnapshot("worker-main-retired", reporting.RuntimePayload{
+		LitestreamSnapshotHealthy: true,
+		SnapshotCollectedAt:       retiredAt,
+	}); err != nil {
+		t.Fatalf("UpdateWorkerRuntimeSnapshot(retired) error = %v", err)
+	}
+
+	activeWorker, err := db.GetWorker("worker-main-sentinel-single")
+	if err != nil || activeWorker.LastHeartbeatAt == nil {
+		t.Fatalf("GetWorker(active) = %+v, err = %v", activeWorker, err)
+	}
+
+	metrics := NewControlMetrics(db)
+	metrics.observeMissingFlyMachines(0)
+	metrics.observeS3OrphanPrefixes(0)
+
+	api := NewAPI(db, nil, metrics, nil, nil, nil)
+	data, err := api.buildHomePageData(httptest.NewRequest(http.MethodGet, "/ui?source=main", nil))
+	if err != nil {
+		t.Fatalf("buildHomePageData() error = %v", err)
+	}
+	if data.Summary.StalestHeartbeatAt == nil || !data.Summary.StalestHeartbeatAt.Equal(*activeWorker.LastHeartbeatAt) {
+		t.Fatalf("StalestHeartbeatAt = %v, want %v (must exclude stopped worker)", data.Summary.StalestHeartbeatAt, activeWorker.LastHeartbeatAt)
+	}
+	if data.Summary.StalestRuntimeAt == nil || !data.Summary.StalestRuntimeAt.Equal(activeAt) {
+		t.Fatalf("StalestRuntimeAt = %v, want %v (must exclude stopped worker)", data.Summary.StalestRuntimeAt, activeAt)
+	}
+	if data.Summary.StoppedWorkers != 1 {
+		t.Fatalf("StoppedWorkers = %d, want 1", data.Summary.StoppedWorkers)
+	}
+	if data.Hygiene.NeedsAttention || !data.Hygiene.HasMissingFlyMachines || !data.Hygiene.HasS3OrphanPrefixes {
+		t.Fatalf("unexpected Hygiene = %+v", data.Hygiene)
+	}
+	var foundSentinel bool
+	for _, w := range data.Workers {
+		if w.Worker.ID == "worker-main-sentinel-single" {
+			foundSentinel = true
+			if strings.Join(w.CheckTypes, ",") != "integrity,coverage" {
+				t.Fatalf("sentinel CheckTypes = %v, want [integrity coverage]", w.CheckTypes)
+			}
+		}
+	}
+	if !foundSentinel {
+		t.Fatal("missing worker-main-sentinel-single in home Workers")
+	}
+}
+
+func TestHomeBodyRendersRolloutSHAsHygieneAndStoppedRows(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	activeHB := now.Add(-15 * time.Second)
+	stoppedHB := now.Add(-39 * 24 * time.Hour)
+
+	data := homePageData{
+		GeneratedAt:         now,
+		SelectedSource:      "main",
+		SelectedSourceLabel: "main branch",
+		Summary: homeSummary{
+			TotalWorkers:   1,
+			HealthyWorkers: 1,
+			StoppedWorkers: 1,
+		},
+		KPIs: homeKPIs{
+			TotalWorkers:              1,
+			HealthyWorkers:            1,
+			FleetHealthPct:            100,
+			HasRollout:                true,
+			RolloutUpdated:            1,
+			RolloutTotal:              1,
+			RolloutStatus:             "stable",
+			RolloutGitSHA:             "ca2129073a379a30dee102108d6ecfdcbebdffab",
+			RolloutGitShortSHA:        "ca21290",
+			RolloutLitestreamSHA:      "1da5cb222d3366f9c89063541171189aeeb8fd5d",
+			RolloutLitestreamShortSHA: "1da5cb222d33",
+			StalestHeartbeatAt:        &activeHB,
+			StalestRuntimeAt:          &activeHB,
+		},
+		Hygiene: homeHygiene{
+			EvidenceHoldCount:        0,
+			EvidenceHoldsAvailable:   true,
+			PendingCleanupsAvailable: true,
+			MissingFlyMachines:       0,
+			HasMissingFlyMachines:    true,
+			S3OrphanPrefixes:         2,
+			HasS3OrphanPrefixes:      true,
+			Complete:                 true,
+			NeedsAttention:           true,
+		},
+		Workers: []homeWorker{
+			{
+				Worker: model.Worker{
+					ID:              "worker-main-sentinel-single",
+					Name:            "worker-main-sentinel-single",
+					Status:          model.WorkerRunning,
+					ProfileName:     "sentinel-single",
+					LastHeartbeatAt: &activeHB,
+				},
+				CheckTypes: []string{"integrity", "coverage"},
+			},
+			{
+				Worker: model.Worker{
+					ID:              "worker-main-retired",
+					Name:            "worker-main-retired",
+					Status:          model.WorkerStopped,
+					ProfileName:     "high-volume",
+					LastHeartbeatAt: &stoppedHB,
+				},
+			},
+		},
+	}
+
+	var body bytes.Buffer
+	if err := uiTemplates.ExecuteTemplate(&body, "home_body", data); err != nil {
+		t.Fatalf("ExecuteTemplate(home_body) error = %v", err)
+	}
+	rendered := body.String()
+
+	for _, want := range []string{
+		`ls 1da5cb222d33`,
+		`soak ca21290`,
+		`checks: integrity, coverage`,
+		`hygiene attention`,
+		`S3 orphans <strong>2</strong>`,
+		`data-status-filter="stopped">Stopped (1)</button>`,
+		`data-status="stopped"`,
+		`<span class="cell-muted">stopped</span>`,
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("rendered home body missing %q", want)
+		}
+	}
+}

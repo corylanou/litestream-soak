@@ -36,6 +36,8 @@ type controlMetrics struct {
 	comparisonInfo            labelMetricState
 	comparisonWorkers         map[string]labelMetricState
 	comparisonDeltas          map[string]labelMetricState
+	missingFlyMachines        atomic.Int64
+	s3OrphanPrefixes          atomic.Int64
 	comparisonFailures        map[string]labelMetricState
 	sourceComparisonInfo      map[string]labelMetricState
 	sourceComparisonWorkers   map[string]labelMetricState
@@ -431,6 +433,8 @@ func NewControlMetrics(db *model.DB) *controlMetrics {
 		sourceComparisonFailure:   make(map[string]labelMetricState),
 		volumeInventory:           make(map[string]volumeMetricState),
 	}
+	m.missingFlyMachines.Store(-1)
+	m.s3OrphanPrefixes.Store(-1)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := m.syncFromDB(ctx, db.WithReadContext(ctx))
@@ -1386,6 +1390,9 @@ func (m *controlMetrics) observeMissingFlyMachines(count int) {
 	if count < 0 {
 		count = 0
 	}
+	if m != nil {
+		m.missingFlyMachines.Store(int64(count))
+	}
 	controlMissingFlyMachineWorkers.Set(float64(count))
 }
 
@@ -1393,7 +1400,23 @@ func (m *controlMetrics) observeS3OrphanPrefixes(count int) {
 	if count < 0 {
 		count = 0
 	}
+	if m != nil {
+		m.s3OrphanPrefixes.Store(int64(count))
+	}
 	controlS3OrphanPrefixCount.Set(float64(count))
+}
+
+func (m *controlMetrics) hygieneObservations() (missingFly int, hasMissingFly bool, s3Orphans int, hasS3Orphans bool) {
+	if m == nil {
+		return 0, false, 0, false
+	}
+	if v := m.missingFlyMachines.Load(); v >= 0 {
+		missingFly, hasMissingFly = int(v), true
+	}
+	if v := m.s3OrphanPrefixes.Load(); v >= 0 {
+		s3Orphans, hasS3Orphans = int(v), true
+	}
+	return missingFly, hasMissingFly, s3Orphans, hasS3Orphans
 }
 func metricValueOrUnknown(v string) string {
 	if v == "" {

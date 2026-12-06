@@ -193,10 +193,16 @@
     rows.forEach(function (row, i) {
       if (!row.dataset.serverIndex) row.dataset.serverIndex = String(i);
     });
+    var table = tbody.closest(".worker-table");
+    var hasActive = table ? table.dataset.hasActive === "true" : rows.some(function (row) {
+      return row.dataset.status !== "stopped";
+    });
     var visible = 0;
     rows.forEach(function (row) {
       var status = row.dataset.status;
-      var match = fleetFilter === "all" || status === fleetFilter || (fleetFilter === "healthy" && status === "passed");
+      var match = (fleetFilter === "all" && (!hasActive || status !== "stopped")) ||
+        status === fleetFilter ||
+        (fleetFilter === "healthy" && status === "passed");
       row.hidden = !match;
       if (match) visible++;
     });

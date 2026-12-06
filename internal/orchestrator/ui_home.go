@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/corylanou/litestream-soak/internal/model"
+	"github.com/corylanou/litestream-soak/internal/workload"
 )
 
 type attentionAction struct {
@@ -41,9 +42,28 @@ type homeKPIs struct {
 	RolloutUpdated           int
 	RolloutTotal             int
 	RolloutStatus            string
+	RolloutGitSHA            string
+	RolloutGitShortSHA       string
+	RolloutLitestreamSHA     string
+	RolloutLitestreamShortSHA string
 	HasRollout               bool
 	StalestHeartbeatAt       *time.Time
 	StalestRuntimeAt         *time.Time
+}
+
+type homeHygiene struct {
+	EvidenceHoldCount        int
+	EvidenceHoldOldestAge    time.Duration
+	EvidenceHoldOldestAgeMS  int
+	EvidenceHoldsAvailable   bool
+	PendingReplicaCleanups   int
+	PendingCleanupsAvailable bool
+	MissingFlyMachines       int
+	HasMissingFlyMachines    bool
+	S3OrphanPrefixes         int
+	HasS3OrphanPrefixes      bool
+	Complete                 bool
+	NeedsAttention           bool
 }
 
 type passRateLine struct {
@@ -144,8 +164,106 @@ func buildHomeKPIs(summary homeSummary, windowStats, previousStats []model.Verif
 		kpis.RolloutUpdated = rollout.UpdatedWorkers
 		kpis.RolloutTotal = rollout.TotalWorkers
 		kpis.RolloutStatus = rollout.Status
+		if sha := strings.TrimSpace(rollout.Deployment.GitSHA); isHexSHA(sha) {
+			kpis.RolloutGitSHA = sha
+			kpis.RolloutGitShortSHA = shortSHALabel(sha, 7)
+		}
+		if sha := strings.TrimSpace(rollout.Deployment.LitestreamSHA); isHexSHA(sha) {
+			kpis.RolloutLitestreamSHA = sha
+			kpis.RolloutLitestreamShortSHA = shortSHALabel(sha, 12)
+		}
 	}
 	return kpis
+}
+
+const hygieneMaxEvidenceHoldAge = 7 * 24 * time.Hour
+
+func (a *API) buildHomeHygiene(now time.Time) homeHygiene {
+	var h homeHygiene
+	if a.db != nil {
+		if workers, err := a.db.ListWorkers(""); err == nil {
+			h.EvidenceHoldsAvailable = true
+			for _, w := range workers {
+				if !w.EvidenceHeld() || w.EvidenceHoldAt == nil {
+					continue
+				}
+				h.EvidenceHoldCount++
+				if age := now.Sub(*w.EvidenceHoldAt); age > 0 && age > h.EvidenceHoldOldestAge {
+					h.EvidenceHoldOldestAge = age
+				}
+			}
+		}
+		if pending, err := a.db.ListAllPendingReplicaCleanups(); err == nil {
+			h.PendingCleanupsAvailable = true
+			h.PendingReplicaCleanups = len(pending)
+		}
+	}
+	if a.metrics != nil {
+		h.MissingFlyMachines, h.HasMissingFlyMachines, h.S3OrphanPrefixes, h.HasS3OrphanPrefixes = a.metrics.hygieneObservations()
+	}
+	h.EvidenceHoldOldestAgeMS = int(h.EvidenceHoldOldestAge.Milliseconds())
+	h.Complete = h.EvidenceHoldsAvailable && h.PendingCleanupsAvailable && h.HasMissingFlyMachines && h.HasS3OrphanPrefixes
+	h.NeedsAttention = h.EvidenceHoldOldestAge > hygieneMaxEvidenceHoldAge ||
+		h.PendingReplicaCleanups > 0 ||
+		(h.HasMissingFlyMachines && h.MissingFlyMachines > 0) ||
+		(h.HasS3OrphanPrefixes && h.S3OrphanPrefixes > 0)
+	return h
+}
+
+func workerCheckTypes(cfg workload.Config, latest *model.Verification) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(kind string) {
+		kind = strings.TrimSpace(kind)
+		if kind == "" {
+			return
+		}
+		if _, ok := seen[kind]; ok {
+			return
+		}
+		seen[kind] = struct{}{}
+		out = append(out, kind)
+	}
+	if cfg.VerifyType != "" {
+		add(cfg.VerifyType)
+	}
+	singleDB := cfg.NumDatabases == 0
+	if singleDB && cfg.LTXCoverageCheck {
+		add("coverage")
+	}
+	if singleDB && cfg.VFSReaderCheck {
+		add("vfs")
+	}
+	if singleDB && cfg.WALResetCheck {
+		add("walreset")
+	}
+	if cfg.FollowCheck {
+		add("follow")
+	}
+	if latest != nil && latest.CheckType != "" {
+		add(latest.CheckType)
+	}
+	return out
+}
+
+func isHexSHA(sha string) bool {
+	if len(sha) < 7 || len(sha) > 40 {
+		return false
+	}
+	for i := 0; i < len(sha); i++ {
+		c := sha[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func shortSHALabel(sha string, max int) string {
+	if len(sha) <= max {
+		return sha
+	}
+	return sha[:max]
 }
 
 func buildHomeChartData(selectedSource string, chartFrom time.Time, selectedStats, mainStats []model.VerificationStat) homeChartData {
