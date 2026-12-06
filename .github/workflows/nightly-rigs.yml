@@ -36,7 +36,11 @@ jobs:
         name: Resolve Litestream SHA
         env:
           LITESTREAM_REF: ${{ inputs.litestream_ref || 'main' }}
-        run: echo "sha=$(scripts/resolve-litestream-sha.sh "$LITESTREAM_REF")" >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          sha=$(scripts/resolve-litestream-sha.sh "$LITESTREAM_REF")
+          test -n "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Run local-rig scenario
         env:
@@ -50,7 +54,7 @@ jobs:
         if: always()
         run: docker compose -f docker-compose.yml down -v || true
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: nightly-rig-${{ matrix.scenario }}

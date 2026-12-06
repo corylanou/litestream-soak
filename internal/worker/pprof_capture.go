@@ -248,12 +248,38 @@ func (c *pprofCapturer) captureEndpoint(ctx context.Context, label, name, endpoi
 
 var pprofMemStatsMarker = []byte("# runtime.MemStats")
 
+func isMemStatsFieldLine(line []byte) bool {
+	trimmed := bytes.TrimRight(line, "\r\n")
+	if !bytes.HasPrefix(trimmed, []byte("# ")) {
+		return false
+	}
+	name, value, ok := bytes.Cut(trimmed[2:], []byte(" = "))
+	if !ok || len(value) == 0 {
+		return false
+	}
+	switch string(name) {
+	case "Alloc", "TotalAlloc", "Sys", "Lookups", "Mallocs", "Frees",
+		"HeapAlloc", "HeapSys", "HeapIdle", "HeapInuse", "HeapReleased", "HeapObjects",
+		"StackInuse", "StackSys", "MSpanInuse", "MSpanSys", "MCacheInuse", "MCacheSys",
+		"BuckHashSys", "GCSys", "OtherSys", "NextGC", "LastGC", "NumGC", "NumForcedGC":
+	default:
+		return false
+	}
+	for _, b := range value {
+		if b < '0' || b > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func copyMemStatsCapture(dst io.Writer, src io.Reader, maxScanBytes, maxWriteBytes int64) (int64, error) {
 	reader := bufio.NewReaderSize(io.LimitReader(src, maxScanBytes+1), 64*1024)
 	var (
 		scanned     int64
 		written     int64
 		found       bool
+		hasField    bool
 		atLineStart = true
 	)
 	for {
@@ -263,8 +289,10 @@ func copyMemStatsCapture(dst io.Writer, src io.Reader, maxScanBytes, maxWriteByt
 			if scanned > maxScanBytes {
 				return written, fmt.Errorf("memstats scan exceeded %d bytes", maxScanBytes)
 			}
-			if !found && atLineStart && bytes.HasPrefix(chunk, pprofMemStatsMarker) {
+			if !found && atLineStart && !errors.Is(err, bufio.ErrBufferFull) && bytes.Equal(bytes.TrimRight(chunk, "\r\n"), pprofMemStatsMarker) {
 				found = true
+			} else if found && atLineStart && !errors.Is(err, bufio.ErrBufferFull) && !hasField && isMemStatsFieldLine(chunk) {
+				hasField = true
 			}
 			if found {
 				if written+int64(len(chunk)) > maxWriteBytes {
@@ -284,6 +312,9 @@ func copyMemStatsCapture(dst io.Writer, src io.Reader, maxScanBytes, maxWriteByt
 		if errors.Is(err, io.EOF) {
 			if !found {
 				return 0, errors.New("missing # runtime.MemStats section")
+			}
+			if !hasField {
+				return 0, errors.New("empty # runtime.MemStats section")
 			}
 			return written, nil
 		}
