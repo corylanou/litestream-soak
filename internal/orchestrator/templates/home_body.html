@@ -91,20 +91,20 @@
         <div class="kpi-label">Rollout{{template "info" "Progress of the latest deployment to this fleet. Until every worker is updated, the pass rate mixes old-build and new-build results. A rollout stuck past the 45m grace window means workers are pinned on the old build - check the rollout details below the fold."}}</div>
         {{if .KPIs.HasRollout}}
         <div class="kpi-value">{{.KPIs.RolloutUpdated}}<span class="kpi-unit">/ {{.KPIs.RolloutTotal}} updated</span></div>
-        <div class="kpi-sub {{deploymentClass .KPIs.RolloutStatus}}">{{.KPIs.RolloutStatus}}</div>
+        <div class="kpi-sub {{deploymentClass .KPIs.RolloutStatus}}">{{.KPIs.RolloutStatus}}{{if or .KPIs.RolloutLitestreamShortSHA .KPIs.RolloutGitShortSHA}} &middot; {{if .KPIs.RolloutLitestreamShortSHA}}<a href="{{litestreamCommitURL .KPIs.RolloutLitestreamSHA}}" target="_blank" rel="noopener" title="Litestream commit {{.KPIs.RolloutLitestreamSHA}}">ls {{.KPIs.RolloutLitestreamShortSHA}}</a>{{end}}{{if and .KPIs.RolloutLitestreamShortSHA .KPIs.RolloutGitShortSHA}} / {{end}}{{if .KPIs.RolloutGitShortSHA}}<a href="{{soakCommitURL .KPIs.RolloutGitSHA}}" target="_blank" rel="noopener" title="Soak commit {{.KPIs.RolloutGitSHA}}">soak {{.KPIs.RolloutGitShortSHA}}</a>{{end}}{{end}}</div>
         {{else}}
         <div class="kpi-value kpi-value-sm">--</div>
         <div class="kpi-sub">no deployments yet</div>
         {{end}}
       </div>
       <div class="kpi">
-        <div class="kpi-label">Stalest heartbeat{{template "info" "How long since the quietest worker last reported in. Stale heartbeats mean the numbers on this page are based on old data - restore visibility first, because you cannot trust a green dashboard fed by silent workers."}}</div>
+        <div class="kpi-label">Stalest heartbeat{{template "info" "How long since the quietest active worker last reported in. Stale heartbeats mean the numbers on this page are based on old data - restore visibility first, because you cannot trust a green dashboard fed by silent workers."}}</div>
         {{if .KPIs.FleetPassed}}
         <div class="kpi-value kpi-value-sm"><span class="status-neutral">torn down</span></div>
-        <div class="kpi-sub" title="Stalest runtime snapshot across the fleet">Stalest runtime <span class="status-neutral">torn down</span></div>
+        <div class="kpi-sub" title="Stalest runtime snapshot across the active fleet">Stalest runtime <span class="status-neutral">torn down</span></div>
         {{else}}
         <div class="kpi-value kpi-value-sm"><span class="{{heartbeatClass .KPIs.StalestHeartbeatAt}}">{{timeAgo .KPIs.StalestHeartbeatAt}}</span></div>
-        <div class="kpi-sub" title="Stalest runtime snapshot across the fleet">Stalest runtime <span class="{{heartbeatClass .KPIs.StalestRuntimeAt}}">{{timeAgo .KPIs.StalestRuntimeAt}}</span></div>
+        <div class="kpi-sub" title="Stalest runtime snapshot across the active fleet">Stalest runtime <span class="{{heartbeatClass .KPIs.StalestRuntimeAt}}">{{timeAgo .KPIs.StalestRuntimeAt}}</span></div>
         {{end}}
       </div>
     </div>
@@ -156,6 +156,17 @@
     </div>
     {{end}}
 
+    <div class="compare-strip" aria-label="Fleet hygiene">
+      <span class="compare-verdict {{if .Hygiene.NeedsAttention}}status-warn{{else if .Hygiene.Complete}}status-good{{else}}status-neutral{{end}}">{{if .Hygiene.NeedsAttention}}hygiene attention{{else if .Hygiene.Complete}}&#10003; hygiene clean{{else}}hygiene partial{{end}}</span>
+      <span class="compare-fact">evidence holds <strong>{{if .Hygiene.EvidenceHoldsAvailable}}{{.Hygiene.EvidenceHoldCount}}{{else}}unavailable{{end}}</strong>{{if and .Hygiene.EvidenceHoldsAvailable (gt .Hygiene.EvidenceHoldCount 0) (gt .Hygiene.EvidenceHoldOldestAgeMS 0)}} (oldest {{formatDuration .Hygiene.EvidenceHoldOldestAgeMS}}){{end}}</span>
+      <span class="compare-fact">pending S3 cleanups <strong>{{if .Hygiene.PendingCleanupsAvailable}}{{.Hygiene.PendingReplicaCleanups}}{{else}}unavailable{{end}}</strong></span>
+      <span class="compare-fact">missing Fly machines <strong>{{if .Hygiene.HasMissingFlyMachines}}{{.Hygiene.MissingFlyMachines}}{{else}}unobserved{{end}}</strong></span>
+      <span class="compare-fact">S3 orphans <strong>{{if .Hygiene.HasS3OrphanPrefixes}}{{.Hygiene.S3OrphanPrefixes}}{{else}}unobserved{{end}}</strong></span>
+      <div class="compare-actions">
+        <a class="btn btn-sm" href="/api/admin/replica-orphans">Orphan audit</a>
+      </div>
+    </div>
+
     <div id="fleet" class="section-head">
       <span class="section-title">Fleet</span>
       <div class="fleet-filters" role="group" aria-label="Filter workers by status">
@@ -164,13 +175,14 @@
         <button type="button" class="chip chip-filter" data-status-filter="degraded">Degraded</button>
         <button type="button" class="chip chip-filter" data-status-filter="probing">Probing</button>
         <button type="button" class="chip chip-filter" data-status-filter="healthy">Healthy</button>
+        {{if gt .Summary.StoppedWorkers 0}}<button type="button" class="chip chip-filter" data-status-filter="stopped">Stopped ({{.Summary.StoppedWorkers}})</button>{{end}}
       </div>
       <span class="panel-note">Updated {{timeAgoValue .GeneratedAt}}</span>
     </div>
 
     {{if .Workers}}
     <div class="panel table-panel">
-      <table class="worker-table">
+      <table class="worker-table" data-has-active="{{if gt .Summary.TotalWorkers 0}}true{{else}}false{{end}}">
         <thead>
           <tr>
             <th style="width:28px;"></th>
@@ -184,11 +196,11 @@
         </thead>
         <tbody>
           {{range .Workers}}
-          <tr class="clickable-row {{if .CompletedSuccess}}{{else if or (eq (statusClass .Worker.Status) "status-bad") (eq (runtimeClass .RuntimeSnapshotStatus) "status-bad")}}row-bad{{else if or (eq (statusClass .Worker.Status) "status-warn") (eq (runtimeClass .RuntimeSnapshotStatus) "status-warn") (eq (litestreamMetricsClass .LitestreamMetricsStatus) "status-warn")}}row-warn{{end}}" data-href="/ui/workers/{{pathEscape .Worker.ID}}" data-status="{{fleetRowStatus .}}" data-worker="{{.Worker.Name}}" data-heartbeat="{{heartbeatUnix .Worker.LastHeartbeatAt}}" data-outcome="{{homeWorkerOutcomeRank .}}" data-signal="{{.CurrentFailureSignature}}">
+          <tr class="clickable-row {{if .CompletedSuccess}}{{else if or (eq (statusClass .Worker.Status) "status-bad") (eq (runtimeClass .RuntimeSnapshotStatus) "status-bad")}}row-bad{{else if or (eq (statusClass .Worker.Status) "status-warn") (eq (runtimeClass .RuntimeSnapshotStatus) "status-warn") (eq (litestreamMetricsClass .LitestreamMetricsStatus) "status-warn")}}row-warn{{end}}" data-href="/ui/workers/{{pathEscape .Worker.ID}}" data-status="{{fleetRowStatus .}}" data-worker="{{.Worker.Name}}" data-heartbeat="{{heartbeatUnix .Worker.LastHeartbeatAt}}" data-outcome="{{homeWorkerOutcomeRank .}}" data-signal="{{.CurrentFailureSignature}}"{{if and (gt $.Summary.TotalWorkers 0) (eq (fleetRowStatus .) "stopped")}} hidden{{end}}>
             <td class="cell-dot"><span class="dot dot-{{if .CompletedSuccess}}good{{else if or (eq (statusClass .Worker.Status) "status-bad") (eq (runtimeClass .RuntimeSnapshotStatus) "status-bad")}}bad{{else if or (eq (statusClass .Worker.Status) "status-warn") (eq (runtimeClass .RuntimeSnapshotStatus) "status-warn") (eq (litestreamMetricsClass .LitestreamMetricsStatus) "status-warn")}}warn{{else if eq (statusClass .Worker.Status) "status-good"}}good{{else}}neutral{{end}}"></span><span class="visually-hidden">{{fleetRowStatus .}}</span></td>
             <td>
               <div class="worker-name"><a class="worker-link" href="/ui/workers/{{pathEscape .Worker.ID}}">{{.Worker.Name}}</a>{{if .CompletedSuccess}} <span class="badge badge-good">passed</span>{{else if ne (statusClass .Worker.Status) "status-good"}} <span class="badge badge-{{if eq (statusClass .Worker.Status) "status-warn"}}warn{{else if eq (statusClass .Worker.Status) "status-bad"}}bad{{else}}neutral{{end}}">{{.Worker.Status}}</span>{{end}}</div>
-              <div class="worker-sub">{{.Worker.ProfileName}}{{with profileSynopsis .Worker.ProfileName}}{{template "info" .}}{{end}} &middot; {{.Workload.MetricLoadMode}}{{if ne .Workload.MetricReplayDataset "none"}} &middot; {{.Workload.MetricReplayDataset}}{{end}}{{if .CompletedSuccess}} &middot; clean soak, torn down{{else}}{{if ne (runtimeClass .RuntimeSnapshotStatus) "status-good"}} &middot; {{runtimeLabel .RuntimeSnapshotStatus}}{{end}}{{if eq (litestreamMetricsClass .LitestreamMetricsStatus) "status-warn"}} &middot; {{litestreamMetricsLabel .LitestreamMetricsStatus}}{{end}}{{end}}</div>
+              <div class="worker-sub">{{.Worker.ProfileName}}{{with profileSynopsis .Worker.ProfileName}}{{template "info" .}}{{end}} &middot; {{.Workload.MetricLoadMode}}{{if ne .Workload.MetricReplayDataset "none"}} &middot; {{.Workload.MetricReplayDataset}}{{end}}{{if .CheckTypes}} &middot; checks: {{joinList .CheckTypes ", "}}{{end}}{{if .CompletedSuccess}} &middot; clean soak, torn down{{else if eq (fleetRowStatus .) "stopped"}} &middot; retired{{else}}{{if ne (runtimeClass .RuntimeSnapshotStatus) "status-good"}} &middot; {{runtimeLabel .RuntimeSnapshotStatus}}{{end}}{{if eq (litestreamMetricsClass .LitestreamMetricsStatus) "status-warn"}} &middot; {{litestreamMetricsLabel .LitestreamMetricsStatus}}{{end}}{{end}}</div>
             </td>
             <td data-label="Checks">
               {{if .Ticks}}
@@ -197,7 +209,7 @@
               <span class="ticks-none">no checks in 7d</span>
               {{end}}
             </td>
-            <td data-label="Heartbeat"><span class="{{heartbeatClass .Worker.LastHeartbeatAt}}" data-tip="{{formatTimePtr .Worker.LastHeartbeatAt}}">{{timeAgo .Worker.LastHeartbeatAt}}</span></td>
+            <td data-label="Heartbeat"><span class="{{if eq (fleetRowStatus .) "stopped"}}cell-muted{{else}}{{heartbeatClass .Worker.LastHeartbeatAt}}{{end}}" data-tip="{{formatTimePtr .Worker.LastHeartbeatAt}}">{{timeAgo .Worker.LastHeartbeatAt}}</span></td>
             <td data-label="Last check">
               {{if .ActiveVerification}}<span class="signal-info" data-tip="{{formatTime .ActiveVerification.StartedAt}}">&#9679; {{if .ActiveVerification.Stale}}stale check{{else}}running{{end}} &middot; {{timeAgoValue .ActiveVerification.StartedAt}}</span>
               {{else if .VerificationActivityUncertain}}<span class="cell-muted">current activity unknown</span>
@@ -205,7 +217,9 @@
               {{else}}<span class="ticks-none">none</span>{{end}}
             </td>
             <td data-label="Signal">
-              {{if .CurrentFailureSignature}}
+              {{if eq (fleetRowStatus .) "stopped"}}
+              <span class="cell-muted">stopped</span>
+              {{else if .CurrentFailureSignature}}
               <span class="badge badge-{{if eq .CurrentFailureSeverity "warn"}}warn{{else}}bad{{end}}" data-tip="{{.CurrentFailureSignature}}">{{shorten .CurrentFailureSignature 48}}</span>
               {{else if .CompletedSuccess}}
               <span class="signal-ok">&#10003; passed</span>
