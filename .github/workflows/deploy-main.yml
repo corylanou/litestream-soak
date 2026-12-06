@@ -253,7 +253,7 @@ jobs:
           CANDIDATE_SHA: ${{ needs.build-worker-image.outputs.litestream_sha }}
         run: bash scripts/test-compatibility.sh "$CANDIDATE_SHA"
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: compatibility-${{ github.sha }}
@@ -336,7 +336,7 @@ jobs:
             echo "Worker rollout may still be in progress. Skipped components retain the actual images shown above."
           } >> "${GITHUB_STEP_SUMMARY}"
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         with:
           name: main-deployment-checkpoint-v1-${{ needs.changes.outputs.target_sha }}
           path: evidence/

@@ -55,7 +55,11 @@ jobs:
         name: Resolve Litestream SHA
         env:
           LITESTREAM_REF: ${{ inputs.litestream_ref || 'main' }}
-        run: echo "sha=$(scripts/resolve-litestream-sha.sh "$LITESTREAM_REF")" >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          sha=$(scripts/resolve-litestream-sha.sh "$LITESTREAM_REF")
+          test -n "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Build Litestream, VFS extension, and workload binaries
         env:
@@ -114,7 +118,7 @@ jobs:
           fi
           cp "$cache_dir/minio" "$cache_dir/mc" "$RUNNER_TEMP/bin/"
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         with:
           name: gate-smoke-bin
           path: ${{ runner.temp }}/bin/
@@ -140,7 +144,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v7
         with:
           name: gate-smoke-bin
           path: ${{ runner.temp }}/bin
@@ -163,7 +167,7 @@ jobs:
         if: always()
         run: scripts/coverage-backend.sh stop "${{ matrix.shard }}"
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         if: failure()
         with:
           name: gate-smoke-${{ matrix.shard }}-logs

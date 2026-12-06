@@ -223,40 +223,74 @@ func TestPprofCapturerExtractsMemStatsFromOversizedHeapDebug(t *testing.T) {
 }
 
 func TestPprofCapturerRejectsMemStatsWithoutMarker(t *testing.T) {
-	dir := t.TempDir()
-	socketPath := filepath.Join("/tmp", fmt.Sprintf("litestream-soak-memstats-nomarker-%d.sock", time.Now().UnixNano()))
-	t.Cleanup(func() { _ = os.Remove(socketPath) })
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{
+			name:    "missing marker",
+			body:    "heap profile: 0: 0 [0: 0]\n",
+			wantErr: "missing # runtime.MemStats",
+		},
+		{
+			name:    "prefix-only marker",
+			body:    "# runtime.MemStatsExtra\n# StackInuse = 1\n",
+			wantErr: "missing # runtime.MemStats",
+		},
+		{
+			name:    "marker without fields",
+			body:    "# runtime.MemStats\n",
+			wantErr: "empty # runtime.MemStats",
+		},
+		{
+			name:    "marker with unrecognized field",
+			body:    "# runtime.MemStats\n# Bogus = 1\n",
+			wantErr: "empty # runtime.MemStats",
+		},
+		{
+			name:    "marker with oversized non-numeric field across buffer boundary",
+			body:    "# runtime.MemStats\n# Alloc = " + strings.Repeat("1", 65536) + "junk\n",
+			wantErr: "empty # runtime.MemStats",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			socketPath := filepath.Join("/tmp", fmt.Sprintf("litestream-soak-memstats-invalid-%d.sock", time.Now().UnixNano()))
+			t.Cleanup(func() { _ = os.Remove(socketPath) })
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/debug/pprof/heap", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, "heap profile: 0: 0 [0: 0]\n")
-	})
-	startTestUnixServer(t, socketPath, mux)
+			mux := http.NewServeMux()
+			mux.HandleFunc("/debug/pprof/heap", func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, tc.body)
+			})
+			startTestUnixServer(t, socketPath, mux)
 
-	cfg := DefaultConfig()
-	cfg.DataDir = dir
-	cfg.SocketPath = socketPath
+			cfg := DefaultConfig()
+			cfg.DataDir = dir
+			cfg.SocketPath = socketPath
 
-	newPprofCapturer(&cfg).captureEndpoint(context.Background(), "hourly", "memstats", "heap?debug=1", 5*time.Second)
+			newPprofCapturer(&cfg).captureEndpoint(context.Background(), "hourly", "memstats", "heap?debug=1", 5*time.Second)
 
-	files, _ := filepath.Glob(filepath.Join(dir, "profiles", "*_hourly_memstats.txt"))
-	if len(files) != 0 {
-		t.Fatalf("expected memstats without marker to be discarded, got %v", files)
-	}
-	metas, _ := filepath.Glob(filepath.Join(dir, "profiles", "*_hourly_memstats.txt.json"))
-	if len(metas) != 1 {
-		t.Fatalf("expected 1 manifest record, got %v", metas)
-	}
-	metaBytes, err := os.ReadFile(metas[0])
-	if err != nil {
-		t.Fatalf("read manifest: %v", err)
-	}
-	var record profileRecord
-	if err := json.Unmarshal(metaBytes, &record); err != nil {
-		t.Fatalf("unmarshal manifest: %v", err)
-	}
-	if !strings.Contains(record.Error, "missing # runtime.MemStats") {
-		t.Fatalf("expected missing marker error, got %+v", record)
+			files, _ := filepath.Glob(filepath.Join(dir, "profiles", "*_hourly_memstats.txt"))
+			if len(files) != 0 {
+				t.Fatalf("expected invalid memstats to be discarded, got %v", files)
+			}
+			metas, _ := filepath.Glob(filepath.Join(dir, "profiles", "*_hourly_memstats.txt.json"))
+			if len(metas) != 1 {
+				t.Fatalf("expected 1 manifest record, got %v", metas)
+			}
+			metaBytes, err := os.ReadFile(metas[0])
+			if err != nil {
+				t.Fatalf("read manifest: %v", err)
+			}
+			var record profileRecord
+			if err := json.Unmarshal(metaBytes, &record); err != nil {
+				t.Fatalf("unmarshal manifest: %v", err)
+			}
+			if !strings.Contains(record.Error, tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %+v", tc.wantErr, record)
+			}
+		})
 	}
 }
 

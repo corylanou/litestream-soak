@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/corylanou/litestream-soak/internal/model"
+	"github.com/corylanou/litestream-soak/internal/reporting"
 	"github.com/corylanou/litestream-soak/internal/s3util"
 )
 
@@ -108,7 +109,7 @@ func (m *Manager) CheckMissingFlyMachines(ctx context.Context) int {
 }
 
 func (m *Manager) hasRecentWorkerEvent(workerID, eventType string, since time.Time) bool {
-	events, err := m.db.ListWorkerEvents(workerID, 20)
+	events, err := m.db.ListWorkerEvents(workerID, 200)
 	if err != nil {
 		return false
 	}
@@ -163,7 +164,12 @@ func (m *Manager) AuditOrphanReplicaPrefixes(ctx context.Context) (OrphanReplica
 			}
 			if vol := strings.TrimSpace(w.FlyVolumeID); vol != "" {
 				knownWorkers[key][key+vol+"/"] = struct{}{}
-				knownWorkers[key][key+vol+"-preserved-chain/"] = struct{}{}
+				knownWorkers[key][key+vol+reporting.PreservedChainPrefixSuffix+"/"] = struct{}{}
+			} else {
+				preservedKey := "soak/" + name + reporting.PreservedChainPrefixSuffix + "/"
+				if knownWorkers[preservedKey] == nil {
+					knownWorkers[preservedKey] = make(map[string]struct{})
+				}
 			}
 		}
 	}
@@ -179,7 +185,12 @@ func (m *Manager) AuditOrphanReplicaPrefixes(ctx context.Context) (OrphanReplica
 			}
 			if vol := strings.TrimSpace(p.VolumeID); vol != "" {
 				knownWorkers[key][key+vol+"/"] = struct{}{}
-				knownWorkers[key][key+vol+"-preserved-chain/"] = struct{}{}
+				knownWorkers[key][key+vol+reporting.PreservedChainPrefixSuffix+"/"] = struct{}{}
+			} else {
+				preservedKey := "soak/" + name + reporting.PreservedChainPrefixSuffix + "/"
+				if knownWorkers[preservedKey] == nil {
+					knownWorkers[preservedKey] = make(map[string]struct{})
+				}
 			}
 		}
 	}
@@ -192,24 +203,34 @@ func (m *Manager) AuditOrphanReplicaPrefixes(ctx context.Context) (OrphanReplica
 		Region:    m.replica.Region,
 	}
 	orphans := make([]string, 0)
+	totalCount := 0
 	knownCount := 0
 	for _, prefix := range prefixes {
 		allowedVols, ok := knownWorkers[prefix]
 		if !ok {
+			totalCount++
 			orphans = append(orphans, prefix)
 			continue
 		}
-		knownCount++
 		if len(allowedVols) == 0 {
+			totalCount++
+			knownCount++
 			continue
 		}
 		volPrefixes, err := s3util.ListCommonPrefixes(auditCtx, s3Cfg, prefix, "/")
 		if err != nil {
-			slog.Warn("Failed to list volume sub-prefixes during orphan audit", "prefix", prefix, "error", err)
+			return OrphanReplicaAudit{}, fmt.Errorf("list volume sub-prefixes for %s: %w", prefix, err)
+		}
+		if len(volPrefixes) == 0 {
+			totalCount++
+			knownCount++
 			continue
 		}
 		for _, vp := range volPrefixes {
-			if _, ok := allowedVols[vp]; !ok {
+			totalCount++
+			if _, ok := allowedVols[vp]; ok {
+				knownCount++
+			} else {
 				orphans = append(orphans, vp)
 			}
 		}
@@ -223,7 +244,7 @@ func (m *Manager) AuditOrphanReplicaPrefixes(ctx context.Context) (OrphanReplica
 		Bucket:         m.replica.Bucket,
 		Prefix:         "soak/",
 		CheckedAt:      time.Now().UTC(),
-		TotalPrefixes:  len(prefixes),
+		TotalPrefixes:  totalCount,
 		KnownPrefixes:  knownCount,
 		OrphanPrefixes: orphans,
 	}, nil

@@ -610,6 +610,7 @@ func TestAuditOrphanReplicaPrefixesIdentifiesOrphansReadOnly(t *testing.T) {
 <ListBucketResult>
   <IsTruncated>false</IsTruncated>
   <CommonPrefixes><Prefix>soak/worker-main-sentinel-single/vol-live/</Prefix></CommonPrefixes>
+  <CommonPrefixes><Prefix>soak/worker-main-sentinel-single/vol-live-pre-upgrade/</Prefix></CommonPrefixes>
   <CommonPrefixes><Prefix>soak/worker-main-sentinel-single/vol-old-orphan/</Prefix></CommonPrefixes>
 </ListBucketResult>`))
 		case "soak/worker-pending/":
@@ -632,12 +633,50 @@ func TestAuditOrphanReplicaPrefixesIdentifiesOrphansReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AuditOrphanReplicaPrefixes() error = %v", err)
 	}
-	if audit.TotalPrefixes != 3 || audit.KnownPrefixes != 2 || len(audit.OrphanPrefixes) != 2 ||
+	if audit.TotalPrefixes != 5 || audit.KnownPrefixes != 3 || len(audit.OrphanPrefixes) != 2 ||
 		audit.OrphanPrefixes[0] != "soak/worker-main-sentinel-single/vol-old-orphan/" ||
 		audit.OrphanPrefixes[1] != "soak/worker-pr-999-orphan/" {
 		t.Fatalf("unexpected audit = %+v", audit)
 	}
 	if got := testutil.ToFloat64(controlS3OrphanPrefixCount); got != 2 {
 		t.Fatalf("soak_control_s3_orphan_prefix_count = %v, want 2", got)
+	}
+}
+
+func TestAuditOrphanReplicaPrefixesPropagatesSubPrefixListError(t *testing.T) {
+	db := openTestDB(t)
+	if err := db.CreateWorker(&model.Worker{
+		ID: "worker-main-sentinel-single", AppName: "litestream-soak", Name: "worker-main-sentinel-single",
+		Status: model.WorkerRunning, Source: "main", GitSHA: "s1", LitestreamSHA: "l1",
+		ProfileName: "sentinel-single", ProfileConfig: "{}", FlyVolumeID: "vol-live",
+	}); err != nil {
+		t.Fatalf("CreateWorker() error = %v", err)
+	}
+
+	s3Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("prefix") {
+		case "soak/":
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <IsTruncated>false</IsTruncated>
+  <CommonPrefixes><Prefix>soak/worker-main-sentinel-single/</Prefix></CommonPrefixes>
+</ListBucketResult>`))
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer s3Server.Close()
+
+	controlS3OrphanPrefixCount.Set(7)
+	mgr := NewManager(nil, db, NewControlMetrics(db), nil, "litestream-soak", ReplicaConfig{
+		Bucket: "test-bucket", Endpoint: s3Server.URL, AccessKey: "k", SecretKey: "s", Region: "auto",
+	}, "", "")
+
+	if _, err := mgr.AuditOrphanReplicaPrefixes(t.Context()); err == nil {
+		t.Fatal("expected error when second-level S3 list fails, got nil")
+	}
+	if got := testutil.ToFloat64(controlS3OrphanPrefixCount); got != 7 {
+		t.Fatalf("soak_control_s3_orphan_prefix_count = %v after failed audit, want unchanged 7", got)
 	}
 }

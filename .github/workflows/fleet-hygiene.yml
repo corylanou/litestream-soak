@@ -37,27 +37,33 @@ jobs:
             echo "SOAK_CONTROL_BASE_URL repository variable is not set" >&2
             exit 1
           fi
+          if ! [[ "$MAX_HOLD_AGE_SECONDS" =~ ^[0-9]+$ ]]; then
+            echo "Invalid max_evidence_hold_age_seconds: ${MAX_HOLD_AGE_SECONDS}" >&2
+            exit 1
+          fi
 
           orphans_json=$(curl -fsS --max-time 30 \
             --user "${SOAK_BASIC_AUTH_USERNAME}:${SOAK_BASIC_AUTH_PASSWORD}" \
             "${base_url}/api/admin/replica-orphans")
-          metrics_txt=$(curl -fsS --max-time 30 \
-            --user "${SOAK_BASIC_AUTH_USERNAME}:${SOAK_BASIC_AUTH_PASSWORD}" \
-            "${base_url}/metrics")
+          metrics_txt=$(curl -fsS --max-time 30 "${base_url}/metrics")
+
+          if ! printf '%s' "$orphans_json" | jq -e -s 'length == 1 and (.[0] | type == "object" and (.orphan_prefixes | type == "array" and all(type == "string")) and (.total_prefixes | type == "number" and . >= 0 and floor == .))' >/dev/null; then
+            echo "Invalid JSON payload from /api/admin/replica-orphans" >&2
+            exit 1
+          fi
 
           orphan_count=$(printf '%s' "$orphans_json" | jq -r '.orphan_prefixes | length')
           total_prefixes=$(printf '%s' "$orphans_json" | jq -r '.total_prefixes')
-          orphan_sample=$(printf '%s' "$orphans_json" | jq -r '.orphan_prefixes[0:10] | join(", ")')
+          orphan_sample=$(printf '%s' "$orphans_json" | jq -r '.orphan_prefixes[0:10] | map(gsub("[\r\n]+"; " ")) | join(", ")')
 
           extract_metric() {
             local name="$1"
-            local val
-            val=$(printf '%s\n' "$metrics_txt" | awk -v m="$name" '$1 == m { print $2; exit }')
-            if [ -z "$val" ]; then
-              echo "missing"
-              return
-            fi
-            printf '%s' "$val"
+            awk -v m="$name" '!found && $1 == m { print $2; found=1 }' <<< "$metrics_txt"
+          }
+
+          is_nonneg_num() {
+            local val="$1"
+            [ -n "$val" ] && awk -v v="$val" 'BEGIN { exit !(v ~ /^[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$/) }'
           }
 
           missing_machines=$(extract_metric "soak_control_missing_fly_machine_workers")
@@ -68,29 +74,33 @@ jobs:
           if [ "$orphan_count" -gt 0 ]; then
             findings+=("S3 orphan replica prefixes: ${orphan_count} of ${total_prefixes} (sample: ${orphan_sample})")
           fi
-          if [ "$missing_machines" = "missing" ]; then
-            findings+=("Metric soak_control_missing_fly_machine_workers missing from /metrics")
+          if ! is_nonneg_num "$missing_machines"; then
+            findings+=("Metric soak_control_missing_fly_machine_workers missing or non-numeric: '${missing_machines}'")
           elif awk -v v="$missing_machines" 'BEGIN { exit !(v > 0) }'; then
             findings+=("Degraded workers missing Fly machine: ${missing_machines}")
           fi
-          if [ "$hold_oldest_age" = "missing" ]; then
-            findings+=("Metric soak_control_evidence_hold_oldest_age_seconds missing from /metrics")
+          if ! is_nonneg_num "$hold_count"; then
+            findings+=("Metric soak_control_evidence_hold_count missing or non-numeric: '${hold_count}'")
+          fi
+          if ! is_nonneg_num "$hold_oldest_age"; then
+            findings+=("Metric soak_control_evidence_hold_oldest_age_seconds missing or non-numeric: '${hold_oldest_age}'")
           elif awk -v v="$hold_oldest_age" -v lim="$MAX_HOLD_AGE_SECONDS" 'BEGIN { exit !(v > lim) }'; then
             findings+=("Evidence hold older than ${MAX_HOLD_AGE_SECONDS}s: count=${hold_count}, oldest_age_seconds=${hold_oldest_age}")
           fi
 
-          summary="orphan_prefixes=${orphan_count}/${total_prefixes}, missing_fly_machines=${missing_machines}, evidence_holds=${hold_count} (oldest=${hold_oldest_age}s)"
+          summary="orphan_prefixes=${orphan_count}/${total_prefixes}, missing_fly_machines=${missing_machines:-missing}, evidence_holds=${hold_count:-missing} (oldest=${hold_oldest_age:-missing}s)"
           echo "Fleet hygiene summary: ${summary}"
           echo "summary=${summary}" >> "$GITHUB_OUTPUT"
 
           if [ "${#findings[@]}" -gt 0 ]; then
             echo "status=alert" >> "$GITHUB_OUTPUT"
+            delim="EOF_$(openssl rand -hex 16)"
             {
-              echo "findings<<EOF"
+              echo "findings<<${delim}"
               for item in "${findings[@]}"; do
                 echo "- ${item}"
               done
-              echo "EOF"
+              echo "${delim}"
             } >> "$GITHUB_OUTPUT"
             printf 'Hygiene findings:\n' >&2
             printf ' - %s\n' "${findings[@]}" >&2
@@ -99,9 +109,10 @@ jobs:
           fi
 
       - name: Alert or resolve fleet-hygiene issue
-        if: github.event_name == 'schedule'
+        if: always() && github.event_name == 'schedule'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHECK_OUTCOME: ${{ steps.check.outcome }}
           HYGIENE_STATUS: ${{ steps.check.outputs.status }}
           HYGIENE_SUMMARY: ${{ steps.check.outputs.summary }}
           HYGIENE_FINDINGS: ${{ steps.check.outputs.findings }}
@@ -109,21 +120,43 @@ jobs:
         run: |
           set -euo pipefail
           title="[fleet-hygiene] Soak fleet hygiene alert"
-          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)
-          if [ "$HYGIENE_STATUS" != "ok" ]; then
+          marker="<!-- fleet-hygiene-alert -->"
+          issues_out=$(
+            gh issue list --repo "$GITHUB_REPOSITORY" --state open --author "app/github-actions" --search "\"$title\" in:title" \
+              --json number,title,body \
+              --jq ".[] | select(.title == \"$title\" and (.body | contains(\"$marker\"))) | .number"
+          )
+          existing_issues=()
+          if [ -n "$issues_out" ]; then
+            mapfile -t existing_issues <<< "$issues_out"
+          fi
+
+          if [ "$CHECK_OUTCOME" = "success" ] && [ "$HYGIENE_STATUS" = "ok" ]; then
+            for num in "${existing_issues[@]}"; do
+              [ -n "$num" ] || continue
+              gh issue close "$num" --repo "$GITHUB_REPOSITORY" --comment "Resolved: fleet hygiene is clean (${HYGIENE_SUMMARY}) (${RUN_URL})."
+            done
+            exit 0
+          fi
+
+          if [ "$CHECK_OUTCOME" != "success" ]; then
             # shellcheck disable=SC2016
-            body=$(printf 'Scheduled `fleet-hygiene` detected live soak fleet hygiene issues.\n\n%s\n\n- Summary: `%s`\n- Run: %s\n' "$HYGIENE_FINDINGS" "$HYGIENE_SUMMARY" "$RUN_URL")
-            if [ -n "$existing" ]; then
-              gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
-            else
-              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
-            fi
-          elif [ -n "$existing" ]; then
-            gh issue close "$existing" --repo "$GITHUB_REPOSITORY" --comment "Resolved: fleet hygiene is clean (${HYGIENE_SUMMARY}) (${RUN_URL})."
+            body=$(printf '%s\nScheduled `fleet-hygiene` failed to inspect the live control plane (step outcome: `%s`).\n\n- Run: %s\n' "$marker" "$CHECK_OUTCOME" "$RUN_URL")
+          else
+            # shellcheck disable=SC2016
+            body=$(printf '%s\nScheduled `fleet-hygiene` detected live soak fleet hygiene issues.\n\n%s\n\n- Summary: `%s`\n- Run: %s\n' "$marker" "$HYGIENE_FINDINGS" "$HYGIENE_SUMMARY" "$RUN_URL")
+          fi
+
+          if [ "${#existing_issues[@]}" -gt 0 ] && [ -n "${existing_issues[0]}" ]; then
+            gh issue comment "${existing_issues[0]}" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
           fi
 
       - name: Fail job on hygiene findings
-        if: steps.check.outputs.status != 'ok'
+        if: steps.check.outcome == 'success' && steps.check.outputs.status != 'ok'
+        env:
+          HYGIENE_SUMMARY: ${{ steps.check.outputs.summary }}
         run: |
-          echo "Fleet hygiene check failed: ${{ steps.check.outputs.summary }}" >&2
+          printf 'Fleet hygiene check failed: %s\n' "$HYGIENE_SUMMARY" >&2
           exit 1
