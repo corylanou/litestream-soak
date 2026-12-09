@@ -118,6 +118,8 @@ func main() {
 		res, err = runL0GapHeal(ctx, cfg)
 	case "compaction-after-snapshot":
 		res, err = runCompactionAfterSnapshot(ctx, cfg)
+	case "page-index-spill":
+		res, err = runPageIndexSpill(ctx, cfg)
 	case "snapshot-compaction-overlap":
 		res, err = runSnapshotCompactionOverlap(ctx, cfg)
 	case "restore-retention-race":
@@ -150,6 +152,8 @@ func scenarioTimeout(scenario string) time.Duration {
 		return time.Duration(intEnv("ONE_SHOT_RACE_SECONDS", raceDefaultSeconds))*time.Second + 2*time.Minute
 	case "constrained-disk":
 		return 5 * time.Minute
+	case "page-index-spill":
+		return time.Duration(intEnv("SOAK_DURATION", 180))*time.Second + 15*time.Minute
 	default:
 		return 3 * time.Minute
 	}
@@ -712,6 +716,654 @@ func runCompactionAfterSnapshot(ctx context.Context, cfg config) (result, error)
 	}
 	res.Pass = gapEngaged && snapshotCoversGap && compacted && len(compactErrs) == 0 && restoreErr == nil && restoredRowCount(restorePath) == totalRows
 	return res, nil
+}
+
+type spillLogCounter struct {
+	inner             slog.Handler
+	maintenanceBusy   atomic.Int64
+	snapshotComplete  atomic.Int64
+	compactionComplete atomic.Int64
+	errorCount        atomic.Int64
+	mu                sync.Mutex
+	recentErrors      []string
+}
+
+func (h *spillLogCounter) Enabled(ctx context.Context, level slog.Level) bool {
+	return level >= slog.LevelDebug
+}
+
+func (h *spillLogCounter) Handle(ctx context.Context, r slog.Record) error {
+	switch r.Message {
+	case "maintenance busy, will retry":
+		h.maintenanceBusy.Add(1)
+	case "snapshot complete":
+		h.snapshotComplete.Add(1)
+	case "compaction complete":
+		h.compactionComplete.Add(1)
+	}
+	if r.Level >= slog.LevelError {
+		h.errorCount.Add(1)
+		h.mu.Lock()
+		if len(h.recentErrors) < 12 {
+			h.recentErrors = append(h.recentErrors, r.Message)
+		}
+		h.mu.Unlock()
+	}
+	if h.inner != nil && h.inner.Enabled(ctx, r.Level) {
+		return h.inner.Handle(ctx, r)
+	}
+	return nil
+}
+
+func (h *spillLogCounter) WithAttrs(attrs []slog.Attr) slog.Handler {
+	var inner slog.Handler
+	if h.inner != nil {
+		inner = h.inner.WithAttrs(attrs)
+	}
+	return &spillLogCounterChild{root: h, inner: inner}
+}
+
+func (h *spillLogCounter) WithGroup(name string) slog.Handler {
+	var inner slog.Handler
+	if h.inner != nil {
+		inner = h.inner.WithGroup(name)
+	}
+	return &spillLogCounterChild{root: h, inner: inner}
+}
+
+type spillLogCounterChild struct {
+	root  *spillLogCounter
+	inner slog.Handler
+}
+
+func (c *spillLogCounterChild) Enabled(ctx context.Context, level slog.Level) bool {
+	return level >= slog.LevelDebug
+}
+
+func (c *spillLogCounterChild) Handle(ctx context.Context, r slog.Record) error {
+	return c.root.Handle(ctx, r)
+}
+
+func (c *spillLogCounterChild) WithAttrs(attrs []slog.Attr) slog.Handler {
+	var inner slog.Handler
+	if c.inner != nil {
+		inner = c.inner.WithAttrs(attrs)
+	}
+	return &spillLogCounterChild{root: c.root, inner: inner}
+}
+
+func (c *spillLogCounterChild) WithGroup(name string) slog.Handler {
+	var inner slog.Handler
+	if c.inner != nil {
+		inner = c.inner.WithGroup(name)
+	}
+	return &spillLogCounterChild{root: c.root, inner: inner}
+}
+
+func readProcessRSSBytes() int64 {
+	out, err := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(os.Getpid())).Output()
+	if err != nil {
+		return 0
+	}
+	kb, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil || kb < 0 {
+		return 0
+	}
+	return kb * 1024
+}
+
+func populateSpillDB(ctx context.Context, dbPath string, pageSize, targetPages int) (int, int, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		return 0, 0, err
+	}
+	sqldb, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return 0, 0, fmt.Errorf("open seed sqlite: %w", err)
+	}
+	defer sqldb.Close()
+	sqldb.SetMaxOpenConns(1)
+
+	for _, pragma := range []string{
+		fmt.Sprintf("PRAGMA page_size = %d", pageSize),
+		"PRAGMA journal_mode = WAL",
+		"PRAGMA synchronous = OFF",
+		"PRAGMA temp_store = MEMORY",
+		"PRAGMA busy_timeout = 10000",
+	} {
+		if _, err := sqldb.ExecContext(ctx, pragma); err != nil {
+			return 0, 0, fmt.Errorf("exec %q: %w", pragma, err)
+		}
+	}
+	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, payload BLOB NOT NULL)`); err != nil {
+		return 0, 0, fmt.Errorf("create items table: %w", err)
+	}
+
+	payloadSize := pageSize - 96
+	if payloadSize < 256 {
+		payloadSize = 256
+	}
+	payload := bytes.Repeat([]byte("S"), payloadSize)
+
+	totalRows := 0
+	const batchSize = 25000
+	for {
+		var pageCount int
+		if err := sqldb.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pageCount); err != nil {
+			return totalRows, 0, fmt.Errorf("query page_count: %w", err)
+		}
+		if pageCount >= targetPages {
+			if _, err := sqldb.ExecContext(ctx, "PRAGMA synchronous = NORMAL"); err != nil {
+				return totalRows, pageCount, err
+			}
+			if _, err := sqldb.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+				return totalRows, pageCount, fmt.Errorf("checkpoint seed db: %w", err)
+			}
+			if err := sqldb.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pageCount); err != nil {
+				return totalRows, 0, err
+			}
+			return totalRows, pageCount, nil
+		}
+		tx, err := sqldb.BeginTx(ctx, nil)
+		if err != nil {
+			return totalRows, pageCount, err
+		}
+		stmt, err := tx.PrepareContext(ctx, "INSERT INTO items (payload) VALUES (?)")
+		if err != nil {
+			_ = tx.Rollback()
+			return totalRows, pageCount, err
+		}
+		for range batchSize {
+			if _, err := stmt.ExecContext(ctx, payload); err != nil {
+				_ = stmt.Close()
+				_ = tx.Rollback()
+				return totalRows, pageCount, err
+			}
+			totalRows++
+		}
+		_ = stmt.Close()
+		if err := tx.Commit(); err != nil {
+			return totalRows, pageCount, err
+		}
+	}
+}
+
+func runPageIndexSpill(ctx context.Context, cfg config) (result, error) {
+	res := baseResult(cfg, "page-index-spill-soak")
+	client := newS3Client(cfg, cfg.S3Prefix, 0, 0)
+	if err := client.DeleteAll(ctx); err != nil {
+		return res, fmt.Errorf("delete s3 prefix: %w", err)
+	}
+
+	pageSize := intEnv("SOAK_PAGE_SIZE", 512)
+	targetPages := intEnv("SOAK_TARGET_PAGES", 1150000)
+	if targetMB := intEnv("SOAK_TARGET_MB", 0); targetMB > 0 {
+		targetPages = (targetMB * 1024 * 1024) / pageSize
+	}
+	soakDuration := time.Duration(intEnv("SOAK_DURATION", 180)) * time.Second
+	maxRSSMB := int64(intEnv("SOAK_MAX_RSS_MB", 1024))
+
+	dbPath := filepath.Join(cfg.WorkDir, "spill-source.db")
+	_ = os.Remove(dbPath)
+	_ = os.Remove(dbPath + "-wal")
+	_ = os.Remove(dbPath + "-shm")
+	_ = os.RemoveAll(dbPath + "-litestream")
+
+	seedStart := time.Now()
+	seededRows, pageCount, err := populateSpillDB(ctx, dbPath, pageSize, targetPages)
+	if err != nil {
+		return res, fmt.Errorf("populate spill db: %w", err)
+	}
+	seedDuration := time.Since(seedStart)
+
+	levels := litestream.CompactionLevels{
+		{Level: 0},
+		{Level: 1, Interval: 10 * time.Second},
+		{Level: 2, Interval: 30 * time.Second},
+	}
+
+	logCounter := &spillLogCounter{
+		inner: slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}),
+	}
+	logger := slog.New(logCounter)
+	prevDefaultLogger := slog.Default()
+	slog.SetDefault(logger)
+	defer slog.SetDefault(prevDefaultLogger)
+
+	openManagedStore := func() (*litestream.DB, *litestream.Store, error) {
+		db := litestream.NewDB(dbPath)
+		db.Logger = logger
+		db.MonitorInterval = time.Second
+		db.Replica = litestream.NewReplica(db)
+		db.Replica.Client = newS3Client(cfg, cfg.S3Prefix, 0, 0)
+		db.Replica.MonitorEnabled = true
+		db.Replica.SyncInterval = time.Second
+
+		store := litestream.NewStore([]*litestream.DB{db}, levels)
+		store.Logger = logger
+		store.CompactionMonitorEnabled = true
+		store.SnapshotInterval = 45 * time.Second
+		store.L0Retention = 30 * time.Second
+		store.L0RetentionCheckInterval = 10 * time.Second
+		if err := store.Open(ctx); err != nil {
+			return nil, nil, fmt.Errorf("open store: %w", err)
+		}
+		return db, store, nil
+	}
+
+	db, store, err := openManagedStore()
+	if err != nil {
+		return res, err
+	}
+	storeOpen := true
+	defer func() {
+		if storeOpen {
+			_ = store.Close(context.Background())
+		}
+	}()
+
+	sqldb, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return res, fmt.Errorf("open writer sqlite: %w", err)
+	}
+	defer sqldb.Close()
+	sqldb.SetMaxOpenConns(1)
+	if _, err := sqldb.ExecContext(ctx, "PRAGMA busy_timeout = 10000"); err != nil {
+		return res, err
+	}
+
+	// Watch <db>-litestream for .ltx-page-index-*.tmp spill files at high frequency.
+	metaDir := db.MetaPath()
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
+
+	var (
+		spillMu            sync.Mutex
+		spillFilesSeen     = make(map[string]struct{})
+		peakConcurrentSpill int
+		spillPolls         atomic.Int64
+	)
+	var watchWG sync.WaitGroup
+	watchWG.Add(1)
+	go func() {
+		defer watchWG.Done()
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-ticker.C:
+				spillPolls.Add(1)
+				entries, _ := filepath.Glob(filepath.Join(metaDir, ".ltx-page-index-*.tmp"))
+				if len(entries) > 0 {
+					spillMu.Lock()
+					if len(entries) > peakConcurrentSpill {
+						peakConcurrentSpill = len(entries)
+					}
+					for _, e := range entries {
+						spillFilesSeen[filepath.Base(e)] = struct{}{}
+					}
+					spillMu.Unlock()
+				}
+			}
+		}
+	}()
+
+	// Sample process RSS, heap-inuse, and goroutines periodically.
+	baselineRSSBytes := readProcessRSSBytes()
+	baselineGoroutines := runtime.NumGoroutine()
+	var (
+		peakRSSBytes          atomic.Int64
+		peakHeapInuse         atomic.Int64
+		peakGoroutines        atomic.Int64
+		rssPhasePostRestart   atomic.Bool
+		rssSamplesPreRestart  atomic.Int64
+		rssSamplesPostRestart atomic.Int64
+	)
+	peakRSSBytes.Store(baselineRSSBytes)
+	if baselineRSSBytes > 0 {
+		rssSamplesPreRestart.Add(1)
+	}
+	peakGoroutines.Store(int64(baselineGoroutines))
+
+	watchWG.Add(1)
+	go func() {
+		defer watchWG.Done()
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		var ms runtime.MemStats
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-ticker.C:
+				if rss := readProcessRSSBytes(); rss > 0 {
+					if rssPhasePostRestart.Load() {
+						rssSamplesPostRestart.Add(1)
+					} else {
+						rssSamplesPreRestart.Add(1)
+					}
+					if rss > peakRSSBytes.Load() {
+						peakRSSBytes.Store(rss)
+					}
+				}
+				runtime.ReadMemStats(&ms)
+				if hi := int64(ms.HeapInuse); hi > peakHeapInuse.Load() {
+					peakHeapInuse.Store(hi)
+				}
+				if g := int64(runtime.NumGoroutine()); g > peakGoroutines.Load() {
+					peakGoroutines.Store(g)
+				}
+			}
+		}
+	}()
+
+	// Continuous write load across the soak window.
+	var totalRows atomic.Int64
+	totalRows.Store(int64(seededRows))
+	var writeErrors atomic.Int64
+	var writerPaused atomic.Bool
+	writePayload := bytes.Repeat([]byte("W"), 300)
+
+	writerCtx, cancelWriter := context.WithCancel(ctx)
+	var writerWG sync.WaitGroup
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-writerCtx.Done():
+				return
+			case <-ticker.C:
+				if writerPaused.Load() {
+					continue
+				}
+				if _, err := sqldb.ExecContext(writerCtx, "INSERT INTO items (payload) VALUES (?)", writePayload); err != nil {
+					if writerCtx.Err() == nil {
+						writeErrors.Add(1)
+					}
+					continue
+				}
+				totalRows.Add(1)
+			}
+		}
+	}()
+
+	// Force an initial snapshot + overlapping compaction contention to guarantee
+	// both real page-index spilling and ErrMaintenanceBusy serialization.
+	var busyReturned atomic.Int64
+	var forcedContentionErrs []string
+	triggerContention := func(curDB *litestream.DB, curStore *litestream.Store) {
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		started := make(chan struct{})
+		done := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			defer close(done)
+			close(started)
+			if _, err := curDB.Snapshot(ctx); err != nil {
+				if strings.Contains(err.Error(), "maintenance busy") {
+					busyReturned.Add(1)
+				} else if ctx.Err() == nil {
+					mu.Lock()
+					forcedContentionErrs = append(forcedContentionErrs, "snapshot: "+err.Error())
+					mu.Unlock()
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-started
+			ticker := time.NewTicker(25 * time.Millisecond)
+			defer ticker.Stop()
+			deadline := time.NewTimer(5 * time.Second)
+			defer deadline.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-deadline.C:
+					return
+				case <-ticker.C:
+					_, err := curStore.CompactDB(ctx, curDB, levels[1])
+					if err == nil {
+						continue
+					}
+					msg := err.Error()
+					switch {
+					case strings.Contains(msg, "maintenance busy"):
+						busyReturned.Add(1)
+						return
+					case strings.Contains(msg, "compaction too early"),
+						strings.Contains(msg, "no compaction"),
+						strings.Contains(msg, "not ready"):
+						continue
+					default:
+						if ctx.Err() == nil {
+							mu.Lock()
+							forcedContentionErrs = append(forcedContentionErrs, "compact: "+msg)
+							mu.Unlock()
+						}
+						return
+					}
+				}
+			}
+		}()
+		wg.Wait()
+	}
+
+	// Wait for initial sync + first snapshot/compaction cycle, then trigger contention.
+	time.Sleep(15 * time.Second)
+	triggerContention(db, store)
+
+	// Wait through the first half of the soak duration, then run a mid-soak restore check.
+	halfDuration := soakDuration / 2
+	if halfDuration < 15*time.Second {
+		halfDuration = 15 * time.Second
+	}
+	select {
+	case <-ctx.Done():
+		cancelWriter()
+		writerWG.Wait()
+		return res, ctx.Err()
+	case <-time.After(halfDuration):
+	}
+
+	midRestorePath := filepath.Join(cfg.WorkDir, "spill-mid-restored.db")
+	_ = os.Remove(midRestorePath)
+	midRestoreDB := litestream.NewDB(filepath.Join(cfg.WorkDir, "spill-mid-restore-handle.db"))
+	midRestoreDB.Replica = litestream.NewReplica(midRestoreDB)
+	midRestoreDB.Replica.Client = newS3Client(cfg, cfg.S3Prefix, 0, 0)
+	midRestoreErr := midRestoreDB.Replica.Restore(ctx, litestream.RestoreOptions{OutputPath: midRestorePath})
+	midIntegrity := ""
+	if midRestoreErr == nil {
+		midIntegrity = quickIntegrityCheck(ctx, midRestorePath)
+	}
+	_ = os.Remove(midRestorePath)
+
+	// Graceful shutdown + restart cycle mid-soak.
+	writerPaused.Store(true)
+	if err := db.Sync(ctx); err != nil {
+		cancelWriter()
+		writerWG.Wait()
+		return res, fmt.Errorf("pre-restart sync: %w", err)
+	}
+	if err := store.Close(ctx); err != nil {
+		cancelWriter()
+		writerWG.Wait()
+		return res, fmt.Errorf("graceful store close: %w", err)
+	}
+	storeOpen = false
+	leftoverMidRestart, _ := filepath.Glob(filepath.Join(metaDir, ".ltx-page-index-*.tmp"))
+
+	db, store, err = openManagedStore()
+	if err != nil {
+		cancelWriter()
+		writerWG.Wait()
+		return res, fmt.Errorf("reopen store after restart: %w", err)
+	}
+	storeOpen = true
+	rssPhasePostRestart.Store(true)
+	preRestartSnapshots := logCounter.snapshotComplete.Load()
+	preRestartCompactions := logCounter.compactionComplete.Load()
+	writerPaused.Store(false)
+
+	// Second half of soak: verify scheduled maintenance continues after restart,
+	// then run another forced contention cycle.
+	select {
+	case <-ctx.Done():
+		cancelWriter()
+		writerWG.Wait()
+		return res, ctx.Err()
+	case <-time.After(halfDuration):
+	}
+	postRestartScheduledSnapshots := logCounter.snapshotComplete.Load() - preRestartSnapshots
+	postRestartScheduledCompactions := logCounter.compactionComplete.Load() - preRestartCompactions
+	triggerContention(db, store)
+
+	// Stop writer cleanly and flush final sync + compaction before shutdown.
+	cancelWriter()
+	writerWG.Wait()
+	if err := db.Sync(ctx); err != nil {
+		return res, fmt.Errorf("final db sync: %w", err)
+	}
+	if err := db.Replica.Sync(ctx); err != nil {
+		return res, fmt.Errorf("final replica sync: %w", err)
+	}
+	var expectedRows int64
+	if err := sqldb.QueryRowContext(ctx, "SELECT COUNT(*) FROM items").Scan(&expectedRows); err != nil {
+		return res, fmt.Errorf("count source rows: %w", err)
+	}
+
+	if err := store.Close(ctx); err != nil {
+		return res, fmt.Errorf("final store close: %w", err)
+	}
+	storeOpen = false
+
+	cancelWatch()
+	watchWG.Wait()
+
+	leftoverFinal, _ := filepath.Glob(filepath.Join(metaDir, ".ltx-page-index-*.tmp"))
+	finalGoroutines := runtime.NumGoroutine()
+
+	// Final restore + full PRAGMA integrity_check + exact row count match.
+	finalRestorePath := filepath.Join(cfg.WorkDir, "spill-final-restored.db")
+	_ = os.Remove(finalRestorePath)
+	finalRestoreDB := litestream.NewDB(filepath.Join(cfg.WorkDir, "spill-final-restore-handle.db"))
+	finalRestoreDB.Replica = litestream.NewReplica(finalRestoreDB)
+	finalRestoreDB.Replica.Client = newS3Client(cfg, cfg.S3Prefix, 0, 0)
+	finalRestoreErr := finalRestoreDB.Replica.Restore(ctx, litestream.RestoreOptions{OutputPath: finalRestorePath})
+
+	var (
+		finalIntegrity string
+		restoredRows   int64
+	)
+	if finalRestoreErr == nil {
+		rsql, err := sql.Open("sqlite", finalRestorePath)
+		if err == nil {
+			_ = rsql.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&finalIntegrity)
+			_ = rsql.QueryRowContext(ctx, "SELECT COUNT(*) FROM items").Scan(&restoredRows)
+			_ = rsql.Close()
+		}
+	}
+	_ = os.Remove(finalRestorePath)
+
+	spillMu.Lock()
+	uniqueSpills := len(spillFilesSeen)
+	peakSpills := peakConcurrentSpill
+	spillMu.Unlock()
+
+	peakRSSMB := peakRSSBytes.Load() / (1024 * 1024)
+	baselineRSSMB := baselineRSSBytes / (1024 * 1024)
+	peakHeapMB := peakHeapInuse.Load() / (1024 * 1024)
+
+	spillObserved := uniqueSpills > 0
+	noLeakedSpills := len(leftoverMidRestart) == 0 && len(leftoverFinal) == 0
+	rssSamplesValid := rssSamplesPreRestart.Load() > 0 && rssSamplesPostRestart.Load() > 0
+	rssBounded := maxRSSMB <= 0 || (rssSamplesValid && peakRSSMB <= maxRSSMB)
+	busyObserved := busyReturned.Load() > 0
+	restoreOK := midRestoreErr == nil && midIntegrity == "ok" && finalRestoreErr == nil && finalIntegrity == "ok" && restoredRows == expectedRows
+	cadenceOK := logCounter.snapshotComplete.Load() >= 2 && logCounter.compactionComplete.Load() >= 2 &&
+		postRestartScheduledSnapshots >= 1 && postRestartScheduledCompactions >= 1
+	noErrors := logCounter.errorCount.Load() == 0 && writeErrors.Load() == 0 && len(forcedContentionErrs) == 0
+
+	res.Stats = map[string]any{
+		"page_size":                          pageSize,
+		"page_count":                         pageCount,
+		"seed_duration_sec":                  int(seedDuration.Seconds()),
+		"soak_duration_sec":                  int(soakDuration.Seconds()),
+		"spill_files_seen":                   uniqueSpills,
+		"peak_concurrent_spills":             peakSpills,
+		"spill_polls":                        spillPolls.Load(),
+		"leftover_spill_files_mid_restart":   len(leftoverMidRestart),
+		"leftover_spill_files_final":         len(leftoverFinal),
+		"baseline_rss_mb":                    baselineRSSMB,
+		"peak_rss_mb":                        peakRSSMB,
+		"max_rss_mb":                         maxRSSMB,
+		"rss_samples_pre_restart":            rssSamplesPreRestart.Load(),
+		"rss_samples_post_restart":           rssSamplesPostRestart.Load(),
+		"peak_heap_inuse_mb":                 peakHeapMB,
+		"baseline_goroutines":                baselineGoroutines,
+		"peak_goroutines":                    peakGoroutines.Load(),
+		"final_goroutines":                   finalGoroutines,
+		"snapshot_completions":               logCounter.snapshotComplete.Load(),
+		"compaction_completions":             logCounter.compactionComplete.Load(),
+		"post_restart_scheduled_snapshots":   postRestartScheduledSnapshots,
+		"post_restart_scheduled_compactions": postRestartScheduledCompactions,
+		"busy_returned":                      busyReturned.Load(),
+		"busy_log_retries":                   logCounter.maintenanceBusy.Load(),
+		"error_logs":                         logCounter.errorCount.Load(),
+		"write_errors":                       writeErrors.Load(),
+		"mid_restore_error":                  errorString(midRestoreErr),
+		"mid_integrity":                      midIntegrity,
+		"final_restore_error":                errorString(finalRestoreErr),
+		"final_integrity":                    finalIntegrity,
+		"source_rows":                        expectedRows,
+		"restored_rows":                      restoredRows,
+	}
+	logCounter.mu.Lock()
+	res.Logs = append(append([]string(nil), logCounter.recentErrors...), forcedContentionErrs...)
+	logCounter.mu.Unlock()
+
+	if finalRestoreErr != nil {
+		res.Error = finalRestoreErr.Error()
+	} else if !spillObserved {
+		res.Error = "no .ltx-page-index-*.tmp spill file observed during snapshot/compaction"
+	} else if !noLeakedSpills {
+		res.Error = fmt.Sprintf("leaked spill files: mid=%d final=%d", len(leftoverMidRestart), len(leftoverFinal))
+	} else if !rssBounded {
+		res.Error = fmt.Sprintf("RSS check failed: peak=%d MB limit=%d MB samples=%d/%d", peakRSSMB, maxRSSMB, rssSamplesPreRestart.Load(), rssSamplesPostRestart.Load())
+	} else if !restoreOK {
+		res.Error = fmt.Sprintf("restore/integrity failed: mid=%q final=%q rows=%d/%d", midIntegrity, finalIntegrity, restoredRows, expectedRows)
+	} else if !busyObserved {
+		res.Error = "ErrMaintenanceBusy was not observed from forced snapshot/compaction contention"
+	} else if !cadenceOK {
+		res.Error = fmt.Sprintf("maintenance cadence check failed: total=%d/%d post_restart=%d/%d",
+			logCounter.snapshotComplete.Load(), logCounter.compactionComplete.Load(),
+			postRestartScheduledSnapshots, postRestartScheduledCompactions)
+	} else if !noErrors {
+		res.Error = fmt.Sprintf("unexpected errors: error_logs=%d write_errors=%d contention_errs=%d",
+			logCounter.errorCount.Load(), writeErrors.Load(), len(forcedContentionErrs))
+	}
+	res.Pass = spillObserved && noLeakedSpills && rssBounded && busyObserved && cadenceOK && restoreOK && noErrors
+	return res, nil
+}
+
+func quickIntegrityCheck(ctx context.Context, path string) string {
+	sqldb, err := sql.Open("sqlite", path)
+	if err != nil {
+		return err.Error()
+	}
+	defer sqldb.Close()
+	var out string
+	if err := sqldb.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&out); err != nil {
+		return err.Error()
+	}
+	return out
 }
 
 func coversRangeContiguous(infos []*ltx.FileInfo, minTXID, maxTXID ltx.TXID) bool {
