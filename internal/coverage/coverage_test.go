@@ -193,7 +193,7 @@ func TestCheckTypeRequirementsAndAllowedFailures(t *testing.T) {
 	t.Parallel()
 
 	results := strings.Join([]string{
-		`{"backend":"minio","databases":1,"result":{"Passed":true,"Status":"passed","CheckType":"integrity"}}`,
+		`{"backend":"minio","databases":1,"result":{"Passed":true,"Status":"passed","CheckType":"coverage"}}`,
 		`{"backend":"minio","databases":1,"result":{"Passed":true,"Status":"passed","CheckType":"coverage"}}`,
 		`{"backend":"minio","databases":1,"result":{"Passed":false,"Status":"failed","CheckType":"walreset","ErrorMessage":"known #1540"}}`,
 	}, "\n")
@@ -220,5 +220,19 @@ func TestCheckTypeRequirementsAndAllowedFailures(t *testing.T) {
 		RequireCheckTypes: []string{"vfs"},
 	}); err == nil || !strings.Contains(err.Error(), "check type vfs never passed") {
 		t.Fatalf("Check() error = %v, want missing vfs check type", err)
+	}
+
+	// Regression: 1 vfs + 1 coverage must NOT satisfy MinPassed=2 when both check types are required.
+	splitResults := strings.Join([]string{
+		`{"backend":"minio","databases":1,"result":{"Passed":true,"Status":"passed","CheckType":"vfs"}}`,
+		`{"backend":"minio","databases":1,"result":{"Passed":true,"Status":"passed","CheckType":"coverage"}}`,
+	}, "\n")
+	if _, err := Check(Input{Results: strings.NewReader(splitResults)}, Requirements{
+		Backend:           "minio",
+		MinPassed:         2,
+		Databases:         1,
+		RequireCheckTypes: []string{"vfs", "coverage"},
+	}); err == nil || !strings.Contains(err.Error(), "check type vfs passed 1 time(s), want at least 2") {
+		t.Fatalf("Check() error = %v, want per-check-type minimum failure", err)
 	}
 }

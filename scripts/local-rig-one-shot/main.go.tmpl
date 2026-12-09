@@ -116,6 +116,8 @@ func main() {
 		res, err = runProviderRestore(ctx, cfg)
 	case "l0-gap-heal":
 		res, err = runL0GapHeal(ctx, cfg)
+	case "compaction-after-snapshot":
+		res, err = runCompactionAfterSnapshot(ctx, cfg)
 	case "snapshot-compaction-overlap":
 		res, err = runSnapshotCompactionOverlap(ctx, cfg)
 	case "restore-retention-race":
@@ -538,6 +540,206 @@ func runL0GapHeal(ctx context.Context, cfg config) (result, error) {
 	}
 	res.Pass = gapEngaged && healed && restoreErr == nil && restoredRowCount(restorePath) == totalRows
 	return res, nil
+}
+
+func runCompactionAfterSnapshot(ctx context.Context, cfg config) (result, error) {
+	res := baseResult(cfg, "compact-level-1-after-snapshot")
+	client := newS3Client(cfg, cfg.S3Prefix, 0, 0)
+	if err := client.DeleteAll(ctx); err != nil {
+		return res, fmt.Errorf("delete s3 prefix: %w", err)
+	}
+
+	dbPath := filepath.Join(cfg.WorkDir, "snap-compact-source.db")
+	levels := litestream.CompactionLevels{
+		{Level: 0},
+		{Level: 1, Interval: time.Second},
+	}
+	db, store, sqldb, err := openLitestreamDB(ctx, dbPath, client, levels)
+	if err != nil {
+		return res, err
+	}
+	defer func() {
+		_ = sqldb.Close()
+		_ = store.Close(context.Background())
+	}()
+
+	if err := insertRows(ctx, sqldb, 0, 64, 1024); err != nil {
+		return res, err
+	}
+	if err := syncDB(ctx, db); err != nil {
+		return res, err
+	}
+	if _, err := db.Snapshot(ctx); err != nil {
+		return res, fmt.Errorf("seed snapshot: %w", err)
+	}
+	l1Info, err := store.CompactDB(ctx, db, levels[1])
+	if err != nil {
+		return res, fmt.Errorf("seed level 1 compaction: %w", err)
+	}
+
+	totalRows := 64
+	for i := 0; i < 3; i++ {
+		if err := insertRows(ctx, sqldb, totalRows, 16, 1024); err != nil {
+			return res, err
+		}
+		totalRows += 16
+		if err := syncDB(ctx, db); err != nil {
+			return res, err
+		}
+	}
+	gapTXID := ltx.TXID(currentTXID(db))
+
+	l0Before, err := listLTXFiles(ctx, client, 0)
+	if err != nil {
+		return res, err
+	}
+	var post []*ltx.FileInfo
+	for _, info := range l0Before {
+		if info.MinTXID > l1Info.MaxTXID {
+			post = append(post, info)
+		}
+	}
+	if len(post) < 3 {
+		return res, fmt.Errorf("expected at least 3 post-boundary l0 files, got %d", len(post))
+	}
+	victim := post[1]
+	if err := client.DeleteLTXFiles(ctx, []*ltx.FileInfo{victim}); err != nil {
+		return res, fmt.Errorf("delete remote interior l0 file: %w", err)
+	}
+	localVictimPath := db.LTXPath(0, victim.MinTXID, victim.MaxTXID)
+	if err := os.Remove(localVictimPath); err != nil {
+		return res, fmt.Errorf("delete local interior l0 file %s: %w", localVictimPath, err)
+	}
+	l0Gapped, err := listLTXFiles(ctx, client, 0)
+	if err != nil {
+		return res, err
+	}
+	gapEngaged := !coversTXID(l0Gapped, victim.MinTXID)
+
+	// Take a covering snapshot so compaction can restart past the unrecoverable L0 gap (#1558).
+	snapInfo, err := db.Snapshot(ctx)
+	if err != nil {
+		return res, fmt.Errorf("covering snapshot: %w", err)
+	}
+	snapshotCoversGap := snapInfo.MaxTXID >= gapTXID
+
+	for i := 0; i < 2; i++ {
+		if err := insertRows(ctx, sqldb, totalRows, 16, 1024); err != nil {
+			return res, err
+		}
+		totalRows += 16
+		if err := syncDB(ctx, db); err != nil {
+			return res, err
+		}
+	}
+	postSnapshotTXID := ltx.TXID(currentTXID(db))
+
+	var compactErrs []string
+	compacted := false
+	iterations := 0
+	var l1After []*ltx.FileInfo
+	for i := 0; i < 10 && !compacted; i++ {
+		iterations = i + 1
+		if _, err := db.Compact(ctx, 1); err != nil {
+			compactErrs = append(compactErrs, "compact: "+err.Error())
+			break
+		}
+		if err := db.Replica.Sync(ctx); err != nil {
+			compactErrs = append(compactErrs, "replica sync: "+err.Error())
+			break
+		}
+		if l1After, err = listLTXFiles(ctx, client, 1); err != nil {
+			return res, err
+		}
+		compacted = coversRangeContiguous(l1After, snapInfo.MaxTXID+1, postSnapshotTXID)
+		if !compacted {
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+
+	// Delete post-snapshot L0 files so restore must reconstruct from snapshot + compacted L1.
+	l0BeforeRestore, err := listLTXFiles(ctx, client, 0)
+	if err != nil {
+		return res, err
+	}
+	var postSnapL0 []*ltx.FileInfo
+	for _, info := range l0BeforeRestore {
+		if info.MinTXID > snapInfo.MaxTXID {
+			postSnapL0 = append(postSnapL0, info)
+		}
+	}
+	if len(postSnapL0) > 0 {
+		if err := client.DeleteLTXFiles(ctx, postSnapL0); err != nil {
+			return res, fmt.Errorf("delete post-snapshot l0 files before restore: %w", err)
+		}
+	}
+
+	restorePath := filepath.Join(cfg.WorkDir, "snap-compact-restored.db")
+	if err := os.Remove(restorePath); err != nil && !os.IsNotExist(err) {
+		return res, err
+	}
+	restoreDB := litestream.NewDB(filepath.Join(cfg.WorkDir, "snap-compact-restore-handle.db"))
+	restoreDB.Replica = litestream.NewReplica(restoreDB)
+	restoreDB.Replica.Client = newS3Client(cfg, cfg.S3Prefix, 0, 0)
+	restoreErr := restoreDB.Replica.Restore(ctx, litestream.RestoreOptions{OutputPath: restorePath})
+
+	res.Files = map[string][]fileInfo{
+		"l0_gapped": encodeFiles(l0Gapped),
+		"l1_after":  encodeFiles(l1After),
+	}
+	res.Stats = map[string]any{
+		"l1_seed_max_txid":        uint64(l1Info.MaxTXID),
+		"victim_min_txid":         uint64(victim.MinTXID),
+		"victim_max_txid":         uint64(victim.MaxTXID),
+		"snapshot_max_txid":       uint64(snapInfo.MaxTXID),
+		"post_snapshot_txid":      uint64(postSnapshotTXID),
+		"post_snapshot_l0_pruned": len(postSnapL0),
+		"gap_engaged":             gapEngaged,
+		"snapshot_covers_gap":     snapshotCoversGap,
+		"compact_iterations":      iterations,
+		"compacted":               compacted,
+		"compact_errors":          len(compactErrs),
+		"restore_error":           errorString(restoreErr),
+		"restored_row_count":      restoredRowCount(restorePath),
+	}
+	res.Logs = tailStrings(compactErrs, 6)
+
+	if len(compactErrs) > 0 {
+		res.Error = compactErrs[len(compactErrs)-1]
+	}
+	if restoreErr != nil {
+		res.Error = restoreErr.Error()
+	}
+	res.Pass = gapEngaged && snapshotCoversGap && compacted && len(compactErrs) == 0 && restoreErr == nil && restoredRowCount(restorePath) == totalRows
+	return res, nil
+}
+
+func coversRangeContiguous(infos []*ltx.FileInfo, minTXID, maxTXID ltx.TXID) bool {
+	if minTXID > maxTXID {
+		return false
+	}
+	sorted := make([]*ltx.FileInfo, len(infos))
+	copy(sorted, infos)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].MinTXID != sorted[j].MinTXID {
+			return sorted[i].MinTXID < sorted[j].MinTXID
+		}
+		return sorted[i].MaxTXID < sorted[j].MaxTXID
+	})
+	next := minTXID
+	for _, info := range sorted {
+		if info.MaxTXID < next {
+			continue
+		}
+		if info.MinTXID > next {
+			return false
+		}
+		if info.MaxTXID >= maxTXID {
+			return true
+		}
+		next = info.MaxTXID + 1
+	}
+	return false
 }
 
 func runConstrainedDisk(ctx context.Context, cfg config) (result, error) {

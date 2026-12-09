@@ -13,7 +13,7 @@ if [ -z "$scenario" ]; then
 fi
 
 case "$scenario" in
-  offline-backlog|compaction-source-stream-drop|uploadpart-retry-quota|provider-http-408|provider-request-canceled|constrained-disk|l0-gap-heal|snapshot-compaction-overlap|restore-retention-race) ;;
+  offline-backlog|compaction-source-stream-drop|uploadpart-retry-quota|provider-http-408|provider-request-canceled|constrained-disk|l0-gap-heal|compaction-after-snapshot|snapshot-compaction-overlap|restore-retention-race) ;;
   *)
     printf 'unknown scenario: %s\n' "$scenario" >&2
     exit 2

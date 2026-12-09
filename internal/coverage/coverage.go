@@ -167,9 +167,17 @@ func Check(input Input, req Requirements) (Summary, error) {
 			}
 		}
 	}
+	minRequired := req.MinPassed
+	if minRequired < 1 {
+		minRequired = 1
+	}
 	for _, ct := range req.RequireCheckTypes {
-		if ct = strings.TrimSpace(ct); ct != "" && summary.CheckTypesPassed[ct] == 0 {
-			problems = append(problems, fmt.Errorf("check type %s never passed", ct))
+		if ct = strings.TrimSpace(ct); ct != "" {
+			if summary.CheckTypesPassed[ct] == 0 {
+				problems = append(problems, fmt.Errorf("check type %s never passed", ct))
+			} else if summary.CheckTypesPassed[ct] < minRequired {
+				problems = append(problems, fmt.Errorf("check type %s passed %d time(s), want at least %d", ct, summary.CheckTypesPassed[ct], minRequired))
+			}
 		}
 	}
 	for _, ct := range req.RequireRecordedCheckTypes {
