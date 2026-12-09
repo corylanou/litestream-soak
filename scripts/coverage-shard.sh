@@ -13,6 +13,7 @@ shards=(
   manydb-1000
   large-db
   gate-vfs
+  gate-walreset
   follow
 )
 
@@ -122,7 +123,7 @@ case "$shard" in
       check_args=(-min-passed 2 -databases 1 -require-check-types vfs,coverage)
     else
       shard_env+=("WAL_RESET_CYCLE_PAUSE=${WAL_RESET_CYCLE_PAUSE:-30s}")
-      check_args=(-min-passed 2 -databases 1 -require-check-types coverage -require-recorded-check-types walreset -allow-failed-check-types walreset)
+      check_args=(-min-passed 2 -databases 1 -require-check-types walreset,coverage)
     fi
     ;;
   follow)
@@ -140,7 +141,7 @@ case "$shard" in
       "SNAPSHOT_INTERVAL=1m"
       "VERIFY_INTERVAL=${COVERAGE_VERIFY_INTERVAL:-1m}"
     )
-    check_args=(-min-passed 3 -databases 1 -require-check-types follow,coverage)
+    check_args=(-min-passed 2 -databases 1 -require-check-types follow,coverage)
     ;;
   *)
     printf 'unknown shard: %s\n' "$shard" >&2

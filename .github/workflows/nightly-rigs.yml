@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [l0-gap-heal, provider-request-canceled]
+        scenario: [l0-gap-heal, compaction-after-snapshot, provider-request-canceled]
     steps:
       - uses: actions/checkout@v5
 
@@ -83,7 +83,7 @@ jobs:
           existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)
           if [ "$RIG_RESULT" != "success" ]; then
             # shellcheck disable=SC2016
-            body=$(printf 'Scheduled `nightly-rigs` failed (`%s`).\n\n- Run: %s\n- Scenarios: `l0-gap-heal`, `provider-request-canceled`\n' "$RIG_RESULT" "$RUN_URL")
+            body=$(printf 'Scheduled `nightly-rigs` failed (`%s`).\n\n- Run: %s\n- Scenarios: `l0-gap-heal`, `compaction-after-snapshot`, `provider-request-canceled`\n' "$RIG_RESULT" "$RUN_URL")
             if [ -n "$existing" ]; then
               gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
             else

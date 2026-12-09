@@ -135,6 +135,8 @@ jobs:
         include:
           - shard: gate-vfs
             duration: "720"
+          - shard: gate-walreset
+            duration: "480"
           - shard: follow
             duration: "420"
     env:
