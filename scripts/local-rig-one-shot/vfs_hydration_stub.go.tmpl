@@ -1,0 +1,12 @@
+//go:build !vfs
+
+package main
+
+import (
+	"context"
+	"fmt"
+)
+
+func runVFSHydration(_ context.Context, cfg config) (result, error) {
+	return baseResult(cfg, "vfs-hydration-soak"), fmt.Errorf("vfs-hydration scenario must be built with -tags vfs")
+}

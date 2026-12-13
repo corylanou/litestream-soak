@@ -27,6 +27,12 @@ var profileCharters = map[string]ProfileCharter{
 		GuardsAgainst: "Discovery, scheduling, and per-database resource regressions that only appear with many databases in one Litestream process.",
 		WhyItMatters:  "Database-per-tenant is a common deployment shape. This keeps continuous fan-out coverage on main without paying for default-cadence S3 LIST traffic across 100 databases.",
 	},
+	"sentinel-vfs": {
+		Synopsis:      "Always-on SQLite VFS hydration sentinel: replicates a primary with alternating sparse writes, dense bursts, active L0->L1->L2->L9 compaction, L0 retention, and periodic DELETE+VACUUM shrink-then-regrow cycles while long-lived hydrated Litestream VFS readers hold read transactions and verify integrity, FileSize consistency, monotonic sequences, S3 GET counts, latency, and RSS/FD usage.",
+		Stresses:      "Hydrated VFS page fetching (whole-file batched streaming vs per-page ranged reads), LockShared isolation during remote polls/fetches, compaction/retention catch-up, and shrink/VACUUM truncation.",
+		GuardsAgainst: "Hydration corruption, stale reads, tail-page resurrection after VACUUM, FileSize mismatches, S3 GET amplification regressions, and memory/FD leaks in the VFS extension.",
+		WhyItMatters:  "Ensures both main and every PR soak continuously test the Litestream VFS extension with real S3/Tigris telemetry alongside standard replicate/restore sentinels.",
+	},
 	"low-volume": {
 		Synopsis:      "The calm baseline: a single writer at 10 writes/s of 1KB rows in the primary region.",
 		Stresses:      "Steady-state replication correctness with almost no load on the system.",

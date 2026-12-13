@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/corylanou/litestream-soak/internal/reporting"
@@ -111,6 +114,63 @@ func (p vfsProbe) String() string {
 // reads once more. Repeatable reads hold when every repeat equals the first;
 // the post-COMMIT read must equal the primary's aggregate after the update
 // (expected) or the cycle proved nothing about the reader.
+type vfsTelemetry struct {
+	s3Delta      s3ProxyLTXGetStats
+	s3Total      s3ProxyLTXGetStats
+	p50MS        float64
+	p95MS        float64
+	p99MS        float64
+	catchUpLagMS float64
+	rssBytes     int64
+	openFDs      int
+	hydratedSize int64
+	expectedSize int64
+}
+
+func (t vfsTelemetry) formatParts() []string {
+	var parts []string
+	if t.s3Total.TotalGETs > 0 {
+		parts = append(parts, fmt.Sprintf(
+			"s3_gets_cycle=%d(whole=%d,ranged=%d) s3_gets_total=%d(whole=%d,ranged=%d,ltx_files=%d,avg_per_ltx=%.2f,max_per_ltx=%d,bytes=%d)",
+			t.s3Delta.TotalGETs, t.s3Delta.WholeFileGETs, t.s3Delta.RangedGETs,
+			t.s3Total.TotalGETs, t.s3Total.WholeFileGETs, t.s3Total.RangedGETs,
+			t.s3Total.DistinctLTXFiles, t.s3Total.AvgGETsPerLTX(), t.s3Total.MaxGETsPerLTX, t.s3Total.BytesReceived,
+		))
+	}
+	if t.p50MS > 0 || t.p95MS > 0 || t.p99MS > 0 {
+		parts = append(parts, fmt.Sprintf("query_ms=p50:%.1f/p95:%.1f/p99:%.1f", t.p50MS, t.p95MS, t.p99MS))
+	}
+	if t.catchUpLagMS > 0 {
+		parts = append(parts, fmt.Sprintf("catchup_lag_ms=%.1f", t.catchUpLagMS))
+	}
+	if t.rssBytes > 0 || t.openFDs > 0 {
+		parts = append(parts, fmt.Sprintf("vfs_rss_bytes=%d vfs_fds=%d", t.rssBytes, t.openFDs))
+	}
+	if t.expectedSize > 0 {
+		parts = append(parts, fmt.Sprintf("file_size=%d expected_file_size=%d", t.hydratedSize, t.expectedSize))
+	}
+	return parts
+}
+
+func latencyQuantilesMS(samples []time.Duration) (p50, p95, p99 float64) {
+	if len(samples) == 0 {
+		return 0, 0, 0
+	}
+	sorted := slices.Clone(samples)
+	slices.Sort(sorted)
+	at := func(q float64) float64 {
+		idx := int(math.Ceil(q*float64(len(sorted)))) - 1
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(sorted) {
+			idx = len(sorted) - 1
+		}
+		return float64(sorted[idx].Microseconds()) / 1000.0
+	}
+	return at(0.50), at(0.95), at(0.99)
+}
+
 type vfsSnapshotOutcome struct {
 	hydration string
 	first     vfsProbe
@@ -120,6 +180,7 @@ type vfsSnapshotOutcome struct {
 	repeats   []vfsProbe
 	after     vfsProbe
 	committed bool
+	telemetry vfsTelemetry
 	err       error
 	logTail   string
 }
@@ -170,6 +231,7 @@ func (o vfsSnapshotOutcome) summary() string {
 	if o.committed {
 		parts = append(parts, "after_commit="+o.after.String(), fmt.Sprintf("confirmed=%t", o.confirmed()))
 	}
+	parts = append(parts, o.telemetry.formatParts()...)
 	if o.err != nil {
 		parts = append(parts, "error="+o.err.Error())
 	}
@@ -203,12 +265,14 @@ type vfsReadQuery struct {
 }
 
 type vfsReadOutcome struct {
-	boundary  uint64
-	txid      uint64
-	hydration string
-	queries   []vfsReadQuery
-	err       error
-	logTail   string
+	boundary       uint64
+	txid           uint64
+	hydration      string
+	queries        []vfsReadQuery
+	checkFailure   string
+	telemetry      vfsTelemetry
+	err            error
+	logTail        string
 }
 
 func (o vfsReadOutcome) mismatches() []vfsReadQuery {
@@ -238,6 +302,10 @@ func (o vfsReadOutcome) summary() string {
 	for _, query := range o.mismatches()[:min(len(o.mismatches()), 5)] {
 		parts = append(parts, fmt.Sprintf("%s vfs=%q primary=%q", query.name, query.vfs, query.primary))
 	}
+	if o.checkFailure != "" {
+		parts = append(parts, "check_failure="+o.checkFailure)
+	}
+	parts = append(parts, o.telemetry.formatParts()...)
 	if o.err != nil {
 		parts = append(parts, "error="+o.err.Error())
 	}
@@ -255,6 +323,8 @@ func vfsReadResult(outcome vfsReadOutcome, startedAt, completedAt time.Time) Ver
 		vfsInconclusive(&result, vfsReadStep, "vfs read check skipped: no queries compared", reporting.SignatureVFSReaderUnavailable)
 	case len(outcome.mismatches()) > 0:
 		vfsFailed(&result, outcome.mismatchError(), "vfs read check failed")
+	case outcome.checkFailure != "":
+		vfsFailed(&result, outcome.checkFailure, "vfs read check failed")
 	default:
 		result.Status = "passed"
 		result.Passed = true
@@ -318,6 +388,14 @@ type vfsReader interface {
 	close()
 }
 
+type vfsResourceSampler interface {
+	resourceUsage() (rssBytes int64, openFDs int)
+}
+
+type vfsFileSizer interface {
+	hydratedFileSize() (int64, error)
+}
+
 // vfsReaderCheck owns the two VFS reader sessions: one that holds long read
 // transactions while the primary writes, and one the verifier queries at each
 // boundary. A session that fails a statement is dropped and started again on
@@ -344,10 +422,13 @@ type vfsReaderCheck struct {
 	logSettle        time.Duration
 	statementTimeout time.Duration
 
-	mu       sync.Mutex
-	sessions map[string]vfsReader
-	stop     context.CancelFunc
-	done     chan struct{}
+	mu           sync.Mutex
+	sessions     map[string]vfsReader
+	observeProxy atomic.Pointer[s3FaultProxy]
+	lastS3Stats  s3ProxyLTXGetStats
+	lastSeenSeq  int64
+	stop         context.CancelFunc
+	done         chan struct{}
 }
 
 func newVFSReaderCheck(cfg Config) *vfsReaderCheck {
@@ -369,13 +450,14 @@ func newVFSReaderCheck(cfg Config) *vfsReaderCheck {
 		sessions:         map[string]vfsReader{},
 	}
 	check.start = func(ctx context.Context, name string) (vfsReader, error) {
-		spec := cfg.vfsSessionSpec(name)
+		endpoint := check.observeProxyEndpoint()
+		spec := cfg.vfsSessionSpecWithEndpoint(name, endpoint)
 		spec.pragmas = vfsReaderPragmas
 		startCtx, cancel := context.WithTimeout(ctx, check.hydrationBudget)
 		defer cancel()
 		return startVFSSession(startCtx, name, spec)
 	}
-	check.primaryQueries = func(ctx context.Context) ([]vfsReadQuery, error) { return primaryReadQueries(ctx, cfg.DBPath) }
+	check.primaryQueries = func(ctx context.Context) ([]vfsReadQuery, error) { return primaryVFSReadQueries(ctx, cfg.DBPath) }
 	check.holdProbe = func() {}
 	check.releaseProbe = func() {}
 	check.updateProbe = func(context.Context) (string, error) { return "", errCacheProbePaused }
@@ -430,10 +512,64 @@ func (c *vfsReaderCheck) drop(name string) {
 	}
 }
 
+func (c *vfsReaderCheck) StartObserveProxy(ctx context.Context) {
+	if c.cfg.ReplicaType != "s3" {
+		return
+	}
+	target := strings.TrimSpace(c.cfg.directS3Endpoint())
+	if target == "" || strings.TrimSpace(c.cfg.S3AccessKey) == "" || strings.TrimSpace(c.cfg.S3SecretKey) == "" {
+		return
+	}
+	proxy := newS3FaultProxy(s3FaultProxyConfig{
+		TargetEndpoint:  target,
+		ListenAddr:      "127.0.0.1:0",
+		Mode:            s3FaultProxyModeObserve,
+		AccessKeyID:     c.cfg.S3AccessKey,
+		SecretAccessKey: c.cfg.S3SecretKey,
+		SessionToken:    c.cfg.S3SessionToken,
+		Region:          c.cfg.S3Region,
+	})
+	if err := proxy.Start(ctx); err != nil {
+		slog.Warn("VFS S3 observe proxy unavailable; VFS reader will connect directly", "error", safeS3FaultProxyError(err))
+		return
+	}
+	c.observeProxy.Store(proxy)
+	slog.Info("Started VFS S3 observe proxy", "listen", proxy.Endpoint(), "target", target)
+}
+
+func (c *vfsReaderCheck) observeProxyEndpoint() string {
+	proxy := c.observeProxy.Load()
+	if proxy == nil {
+		return ""
+	}
+	return proxy.Endpoint()
+}
+
+func (c *vfsReaderCheck) collectTelemetry(sessionName string, session vfsReader, samples []time.Duration, catchUpLag time.Duration) vfsTelemetry {
+	var tel vfsTelemetry
+	tel.p50MS, tel.p95MS, tel.p99MS = latencyQuantilesMS(samples)
+	tel.catchUpLagMS = float64(catchUpLag.Microseconds()) / 1000.0
+	if sampler, ok := session.(vfsResourceSampler); ok {
+		tel.rssBytes, tel.openFDs = sampler.resourceUsage()
+	}
+	proxy := c.observeProxy.Load()
+	if proxy != nil {
+		cur := proxy.LTXGetStats()
+		c.mu.Lock()
+		tel.s3Delta = cur.Delta(c.lastS3Stats)
+		tel.s3Total = cur
+		c.lastS3Stats = cur
+		c.mu.Unlock()
+	}
+	RecordVFSTelemetry(sessionName, tel.s3Total, tel.p50MS, tel.p95MS, tel.p99MS, tel.catchUpLagMS, tel.rssBytes, tel.openFDs)
+	return tel
+}
+
 func (c *vfsReaderCheck) Stop() {
 	c.mu.Lock()
 	stop, done := c.stop, c.done
 	c.mu.Unlock()
+	proxy := c.observeProxy.Swap(nil)
 	if stop != nil {
 		stop()
 	}
@@ -442,6 +578,11 @@ func (c *vfsReaderCheck) Stop() {
 	}
 	for _, name := range []string{vfsSnapshotSession, vfsReadSession} {
 		c.drop(name)
+	}
+	if proxy != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = proxy.Close(ctx)
+		cancel()
 	}
 }
 
@@ -480,6 +621,10 @@ func (c *vfsReaderCheck) runSnapshot(ctx context.Context) (outcome vfsSnapshotOu
 		outcome.err = err
 		return outcome
 	}
+	var (
+		querySamples []time.Duration
+		catchUpLag   time.Duration
+	)
 	inTransaction := false
 	defer func() {
 		if inTransaction && vfsSessionReusable(outcome.err) {
@@ -487,6 +632,7 @@ func (c *vfsReaderCheck) runSnapshot(ctx context.Context) (outcome vfsSnapshotOu
 				outcome.err = err
 			}
 		}
+		outcome.telemetry = c.collectTelemetry(vfsSnapshotSession, session, querySamples, catchUpLag)
 		outcome.logTail = session.logTail()
 		if !vfsSessionReusable(outcome.err) {
 			c.drop(vfsSnapshotSession)
@@ -501,9 +647,11 @@ func (c *vfsReaderCheck) runSnapshot(ctx context.Context) (outcome vfsSnapshotOu
 		return outcome
 	}
 	inTransaction = true
+	qStart := c.clock()
 	if outcome.first, outcome.err = c.probe(ctx, session); outcome.err != nil {
 		return outcome
 	}
+	querySamples = append(querySamples, c.clock().Sub(qStart))
 	if outcome.expected, outcome.err = c.writeProbe(ctx); outcome.err != nil {
 		return outcome
 	}
@@ -511,9 +659,11 @@ func (c *vfsReaderCheck) runSnapshot(ctx context.Context) (outcome vfsSnapshotOu
 		outcome.err = fmt.Errorf("%w: sync after probe update: %v", errVFSProbeSyncFailed, outcome.err)
 		return outcome
 	}
+	waitStart := c.clock()
 	if outcome.reached, outcome.err = c.waitTXID(ctx, session, outcome.syncTXID); outcome.err != nil {
 		return outcome
 	}
+	catchUpLag = c.clock().Sub(waitStart)
 	if outcome.err = c.hydrationActive(session); outcome.err != nil {
 		return outcome
 	}
@@ -521,11 +671,13 @@ func (c *vfsReaderCheck) runSnapshot(ctx context.Context) (outcome vfsSnapshotOu
 		if outcome.err = sleepContext(ctx, c.repeatInterval); outcome.err != nil {
 			return outcome
 		}
+		qStart = c.clock()
 		repeat, err := c.probe(ctx, session)
 		if err != nil {
 			outcome.err = err
 			return outcome
 		}
+		querySamples = append(querySamples, c.clock().Sub(qStart))
 		outcome.repeats = append(outcome.repeats, repeat)
 	}
 	if _, outcome.err = c.exec(ctx, session, "COMMIT"); outcome.err != nil {
@@ -533,9 +685,11 @@ func (c *vfsReaderCheck) runSnapshot(ctx context.Context) (outcome vfsSnapshotOu
 	}
 	inTransaction = false
 	outcome.committed = true
+	qStart = c.clock()
 	if outcome.after, outcome.err = c.probe(ctx, session); outcome.err != nil {
 		return outcome
 	}
+	querySamples = append(querySamples, c.clock().Sub(qStart))
 	outcome.err = c.settledHydrationActive(ctx, session)
 	return outcome
 }
@@ -606,7 +760,15 @@ func (c *vfsReaderCheck) runRead(ctx context.Context, boundary uint64) (outcome 
 		outcome.err = err
 		return outcome
 	}
+	var (
+		querySamples []time.Duration
+		catchUpLag   time.Duration
+	)
 	defer func() {
+		tel := c.collectTelemetry(vfsReadSession, session, querySamples, catchUpLag)
+		tel.hydratedSize = outcome.telemetry.hydratedSize
+		tel.expectedSize = outcome.telemetry.expectedSize
+		outcome.telemetry = tel
 		outcome.logTail = session.logTail()
 		if !vfsSessionReusable(outcome.err) {
 			c.drop(vfsReadSession)
@@ -615,9 +777,11 @@ func (c *vfsReaderCheck) runRead(ctx context.Context, boundary uint64) (outcome 
 	if outcome.hydration, outcome.err = c.waitHydrated(ctx, session, c.readHydration); outcome.err != nil {
 		return outcome
 	}
+	waitStart := c.clock()
 	if outcome.txid, outcome.err = c.waitTXID(ctx, session, boundary); outcome.err != nil {
 		return outcome
 	}
+	catchUpLag = c.clock().Sub(waitStart)
 	if outcome.err = c.hydrationActive(session); outcome.err != nil {
 		return outcome
 	}
@@ -626,15 +790,56 @@ func (c *vfsReaderCheck) runRead(ctx context.Context, boundary uint64) (outcome 
 		outcome.err = fmt.Errorf("%w: read primary: %v", errVFSReaderUnavailable, err)
 		return outcome
 	}
+	var (
+		vfsPageCount int64
+		vfsPageSize  int64
+		vfsMaxSeq    int64
+		sawSeq       bool
+	)
 	for i := range queries {
+		qStart := c.clock()
 		rows, err := c.exec(ctx, session, queries[i].statement)
 		if err != nil {
 			outcome.err = err
 			return outcome
 		}
+		querySamples = append(querySamples, c.clock().Sub(qStart))
 		queries[i].vfs = strings.Join(rows, "\n")
+		switch queries[i].name {
+		case "page_count":
+			vfsPageCount, _ = strconv.ParseInt(strings.TrimSpace(queries[i].vfs), 10, 64)
+		case "page_size":
+			vfsPageSize, _ = strconv.ParseInt(strings.TrimSpace(queries[i].vfs), 10, 64)
+		case vfsSeqTable + " aggregate":
+			if parsed, err := parseVFSProbe(queries[i].vfs); err == nil {
+				vfsMaxSeq = parsed.max
+				sawSeq = true
+			}
+		}
 	}
 	outcome.queries = queries
+	if sawSeq {
+		c.mu.Lock()
+		prev := c.lastSeenSeq
+		if vfsMaxSeq < prev {
+			outcome.checkFailure = fmt.Sprintf("vfs monotonic sequence regression: max(seq)=%d < previous=%d at txid %s", vfsMaxSeq, prev, formatTXID(boundary))
+		} else {
+			c.lastSeenSeq = vfsMaxSeq
+		}
+		c.mu.Unlock()
+	}
+	if vfsPageCount > 0 && vfsPageSize > 0 {
+		expectedSize := vfsPageCount * vfsPageSize
+		outcome.telemetry.expectedSize = expectedSize
+		if sizer, ok := session.(vfsFileSizer); ok {
+			if actualSize, err := sizer.hydratedFileSize(); err == nil {
+				outcome.telemetry.hydratedSize = actualSize
+				if actualSize != expectedSize && outcome.checkFailure == "" {
+					outcome.checkFailure = fmt.Sprintf("vfs hydrated file size mismatch: hydrated=%d expected=%d (page_count=%d * page_size=%d) at txid %s", actualSize, expectedSize, vfsPageCount, vfsPageSize, formatTXID(boundary))
+				}
+			}
+		}
+	}
 	outcome.err = c.settledHydrationActive(ctx, session)
 	return outcome
 }
@@ -753,6 +958,42 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+// primaryVFSReadQueries builds the full VFS verification query set: everything
+// in primaryReadQueries plus PRAGMA integrity_check, PRAGMA page_count,
+// PRAGMA page_size, and (when present) the monotonic vfs_seq aggregate.
+func primaryVFSReadQueries(ctx context.Context, path string) ([]vfsReadQuery, error) {
+	queries, err := primaryReadQueries(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	uri := url.URL{Scheme: "file", Path: path, RawQuery: fmt.Sprintf("mode=ro&_pragma=busy_timeout(%d)", logicalReadBusyTimeout.Milliseconds())}
+	db, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+
+	extra := []vfsReadQuery{
+		{name: "integrity_check", statement: "PRAGMA integrity_check", primary: "ok"},
+		{name: "page_count", statement: "PRAGMA page_count"},
+		{name: "page_size", statement: "PRAGMA page_size"},
+	}
+	var hasSeq int
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?", vfsSeqTable).Scan(&hasSeq); err == nil && hasSeq > 0 {
+		extra = append(extra, vfsReadQuery{name: vfsSeqTable + " aggregate", statement: vfsSeqQuery})
+	}
+	for i := range extra {
+		if extra[i].primary != "" {
+			continue
+		}
+		if extra[i].primary, err = queryListRows(ctx, db, extra[i].statement); err != nil {
+			return nil, fmt.Errorf("%s: %w", extra[i].name, err)
+		}
+	}
+	return append(queries, extra...), nil
 }
 
 // primaryReadQueries reads the probe aggregate and every user table's row

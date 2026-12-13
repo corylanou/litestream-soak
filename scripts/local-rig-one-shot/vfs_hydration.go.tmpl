@@ -1,0 +1,843 @@
+//go:build vfs
+
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/benbjohnson/litestream"
+	_ "github.com/mattn/go-sqlite3"
+	"github.com/psanford/sqlite3vfs"
+	"github.com/superfly/ltx"
+)
+
+type vfsCountingClient struct {
+	inner litestream.ReplicaClient
+
+	mu             sync.Mutex
+	totalGETs      uint64
+	wholeFileGETs  uint64
+	rangedGETs     uint64
+	bytesRead      uint64
+	getsByFile     map[string]uint64
+	maxGETsPerFile uint64
+
+	injectFailRemaining atomic.Int32
+	injectedFailures    atomic.Int64
+}
+
+func newVFSCountingClient(inner litestream.ReplicaClient) *vfsCountingClient {
+	return &vfsCountingClient{
+		inner:      inner,
+		getsByFile: make(map[string]uint64),
+	}
+}
+
+func (c *vfsCountingClient) Type() string { return c.inner.Type() }
+
+func (c *vfsCountingClient) Init(ctx context.Context) error { return c.inner.Init(ctx) }
+
+func (c *vfsCountingClient) SetLogger(logger *slog.Logger) { c.inner.SetLogger(logger) }
+
+func (c *vfsCountingClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	return c.inner.LTXFiles(ctx, level, seek, useMetadata)
+}
+
+func (c *vfsCountingClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	return c.inner.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+}
+
+func (c *vfsCountingClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) error {
+	return c.inner.DeleteLTXFiles(ctx, a)
+}
+
+func (c *vfsCountingClient) DeleteAll(ctx context.Context) error {
+	return c.inner.DeleteAll(ctx)
+}
+
+func (c *vfsCountingClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	if c.injectFailRemaining.Load() > 0 {
+		if c.injectFailRemaining.Add(-1) >= 0 {
+			c.injectedFailures.Add(1)
+			return nil, fmt.Errorf("injected vfs hydration network error for L%d/%s-%s", level, minTXID, maxTXID)
+		}
+		c.injectFailRemaining.Store(0)
+	}
+
+	rc, err := c.inner.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+	if err != nil {
+		return nil, err
+	}
+
+	key := fmt.Sprintf("%04d/%s-%s", level, minTXID, maxTXID)
+	c.mu.Lock()
+	c.totalGETs++
+	if offset == 0 && size == 0 {
+		c.wholeFileGETs++
+	} else {
+		c.rangedGETs++
+	}
+	c.getsByFile[key]++
+	if c.getsByFile[key] > c.maxGETsPerFile {
+		c.maxGETsPerFile = c.getsByFile[key]
+	}
+	c.mu.Unlock()
+
+	return &vfsCountingReadCloser{ReadCloser: rc, parent: c}, nil
+}
+
+type vfsCountingReadCloser struct {
+	io.ReadCloser
+	parent *vfsCountingClient
+}
+
+func (r *vfsCountingReadCloser) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if n > 0 {
+		r.parent.mu.Lock()
+		r.parent.bytesRead += uint64(n)
+		r.parent.mu.Unlock()
+	}
+	return n, err
+}
+
+type vfsGetSnapshot struct {
+	TotalGETs     uint64  `json:"total_gets"`
+	WholeFileGETs uint64  `json:"whole_file_gets"`
+	RangedGETs    uint64  `json:"ranged_gets"`
+	DistinctFiles uint64  `json:"distinct_ltx_files"`
+	AvgPerLTX     float64 `json:"avg_gets_per_ltx"`
+	MaxPerLTX     uint64  `json:"max_gets_per_ltx"`
+	BytesRead     uint64  `json:"bytes_read"`
+}
+
+func (c *vfsCountingClient) Snapshot() vfsGetSnapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	distinct := uint64(len(c.getsByFile))
+	avg := 0.0
+	if distinct > 0 {
+		avg = float64(c.totalGETs) / float64(distinct)
+	}
+	return vfsGetSnapshot{
+		TotalGETs:     c.totalGETs,
+		WholeFileGETs: c.wholeFileGETs,
+		RangedGETs:    c.rangedGETs,
+		DistinctFiles: distinct,
+		AvgPerLTX:     math.Round(avg*100) / 100,
+		MaxPerLTX:     c.maxGETsPerFile,
+		BytesRead:     c.bytesRead,
+	}
+}
+
+func (s vfsGetSnapshot) Delta(prev vfsGetSnapshot) vfsGetSnapshot {
+	sub := func(a, b uint64) uint64 {
+		if a >= b {
+			return a - b
+		}
+		return a
+	}
+	dTotal := sub(s.TotalGETs, prev.TotalGETs)
+	dFiles := sub(s.DistinctFiles, prev.DistinctFiles)
+	avg := 0.0
+	if dFiles > 0 {
+		avg = float64(dTotal) / float64(dFiles)
+	}
+	return vfsGetSnapshot{
+		TotalGETs:     dTotal,
+		WholeFileGETs: sub(s.WholeFileGETs, prev.WholeFileGETs),
+		RangedGETs:    sub(s.RangedGETs, prev.RangedGETs),
+		DistinctFiles: dFiles,
+		AvgPerLTX:     math.Round(avg*100) / 100,
+		MaxPerLTX:     s.MaxPerLTX,
+		BytesRead:     sub(s.BytesRead, prev.BytesRead),
+	}
+}
+
+type vfsHydrationLogState struct {
+	hydrationDone     atomic.Bool
+	hydrationErrors   atomic.Int64
+	hydrationFallback atomic.Int64
+}
+
+type vfsHydrationLogWatcher struct {
+	inner slog.Handler
+	state *vfsHydrationLogState
+}
+
+func newVFSHydrationLogWatcher(inner slog.Handler) *vfsHydrationLogWatcher {
+	return &vfsHydrationLogWatcher{inner: inner, state: &vfsHydrationLogState{}}
+}
+
+func (h *vfsHydrationLogWatcher) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.inner.Enabled(ctx, level)
+}
+
+func (h *vfsHydrationLogWatcher) Handle(ctx context.Context, r slog.Record) error {
+	if strings.Contains(r.Message, "hydration complete") {
+		h.state.hydrationDone.Store(true)
+	}
+	if strings.Contains(r.Message, "hydration") && r.Level >= slog.LevelError {
+		h.state.hydrationErrors.Add(1)
+	}
+	if strings.Contains(r.Message, "cannot fetch new ltx files") || (strings.Contains(r.Message, "hydration") && strings.Contains(r.Message, "failed")) {
+		h.state.hydrationFallback.Add(1)
+	}
+	return h.inner.Handle(ctx, r)
+}
+
+func (h *vfsHydrationLogWatcher) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &vfsHydrationLogWatcher{inner: h.inner.WithAttrs(attrs), state: h.state}
+}
+
+func (h *vfsHydrationLogWatcher) WithGroup(name string) slog.Handler {
+	return &vfsHydrationLogWatcher{inner: h.inner.WithGroup(name), state: h.state}
+}
+
+func vfsQuantilesMS(samples []time.Duration) (p50, p95, p99 float64) {
+	if len(samples) == 0 {
+		return 0, 0, 0
+	}
+	sorted := slices.Clone(samples)
+	slices.Sort(sorted)
+	at := func(q float64) float64 {
+		idx := int(math.Ceil(q*float64(len(sorted)))) - 1
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(sorted) {
+			idx = len(sorted) - 1
+		}
+		return math.Round(float64(sorted[idx].Microseconds())/10.0) / 100.0
+	}
+	return at(0.50), at(0.95), at(0.99)
+}
+
+func sampleSelfRSSAndFDs() (rssBytes int64, openFDs int) {
+	pid := os.Getpid()
+	if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid)); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(line, "VmRSS:") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 {
+					if kb, err := strconv.ParseInt(fields[1], 10, 64); err == nil {
+						rssBytes = kb * 1024
+					}
+				}
+				break
+			}
+		}
+	} else if runtime.GOOS == "darwin" {
+		if out, err := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(pid)).Output(); err == nil {
+			if kb, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64); err == nil {
+				rssBytes = kb * 1024
+			}
+		}
+	}
+	if entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid)); err == nil {
+		openFDs = len(entries)
+	} else if entries, err := os.ReadDir("/dev/fd"); err == nil {
+		openFDs = len(entries)
+	}
+	return rssBytes, openFDs
+}
+
+func runVFSHydration(ctx context.Context, cfg config) (result, error) {
+	res := baseResult(cfg, "vfs-hydration-soak")
+
+	writerS3 := newS3Client(cfg, cfg.S3Prefix, 0, 0)
+	if err := writerS3.DeleteAll(ctx); err != nil {
+		return res, fmt.Errorf("delete s3 prefix: %w", err)
+	}
+
+	dbPath := filepath.Join(cfg.WorkDir, "vfs-primary.db")
+	_ = os.Remove(dbPath)
+	_ = os.Remove(dbPath + "-wal")
+	_ = os.Remove(dbPath + "-shm")
+	_ = os.RemoveAll(dbPath + "-litestream")
+
+	// Seed primary database with enough rows (~4 MiB) so dense updates span many pages
+	// and sparse updates touch only a tiny fraction of each compacted file.
+	writerDB, err := sql.Open("sqlite3", fmt.Sprintf("file:%s?_journal_mode=WAL&_busy_timeout=10000", dbPath))
+	if err != nil {
+		return res, fmt.Errorf("open writer sqlite: %w", err)
+	}
+	defer writerDB.Close()
+	writerDB.SetMaxOpenConns(1)
+
+	const (
+		totalRows   = 1024
+		payloadSize = 3500
+	)
+	if _, err := writerDB.ExecContext(ctx, `
+		CREATE TABLE vfs_data (
+			id INTEGER PRIMARY KEY,
+			seq INTEGER NOT NULL,
+			kind TEXT NOT NULL,
+			payload BLOB NOT NULL
+		);
+		CREATE TABLE vfs_shrink (
+			id INTEGER PRIMARY KEY,
+			generation INTEGER NOT NULL,
+			payload BLOB NOT NULL
+		);
+	`); err != nil {
+		return res, fmt.Errorf("create schema: %w", err)
+	}
+	seedSQL := fmt.Sprintf(
+		"WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s WHERE n < %d) INSERT INTO vfs_data(id, seq, kind, payload) SELECT n, n, 'init', randomblob(%d) FROM s",
+		totalRows, payloadSize,
+	)
+	if _, err := writerDB.ExecContext(ctx, seedSQL); err != nil {
+		return res, fmt.Errorf("seed vfs_data: %w", err)
+	}
+
+	// Start Litestream replication with aggressive L0->L1->L2->L9 compaction + L0 retention.
+	writerLogger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	lsDB := litestream.NewDB(dbPath)
+	lsDB.Logger = writerLogger
+	lsDB.MonitorInterval = 250 * time.Millisecond
+	lsDB.Replica = litestream.NewReplica(lsDB)
+	lsDB.Replica.Client = writerS3
+	lsDB.Replica.MonitorEnabled = true
+	lsDB.Replica.SyncInterval = 250 * time.Millisecond
+
+	levels := litestream.CompactionLevels{
+		{Level: 0},
+		{Level: 1, Interval: 5 * time.Second},
+		{Level: 2, Interval: 15 * time.Second},
+		{Level: 3, Interval: 30 * time.Second},
+	}
+	store := litestream.NewStore([]*litestream.DB{lsDB}, levels)
+	store.Logger = writerLogger
+	store.CompactionMonitorEnabled = true
+	store.SnapshotInterval = 20 * time.Second
+	store.L0Retention = 15 * time.Second
+	store.L0RetentionCheckInterval = 5 * time.Second
+
+	if err := store.Open(ctx); err != nil {
+		return res, fmt.Errorf("open litestream store: %w", err)
+	}
+	defer func() { _ = store.Close(context.Background()) }()
+
+	if err := lsDB.SyncAndWait(ctx); err != nil {
+		return res, fmt.Errorf("initial sync: %w", err)
+	}
+
+	// Each concurrent VFS reader gets its own hydration file so independent
+	// Hydrator instances never overwrite one another's local file while a
+	// sibling holds LockShared; all readers share readerS3 so S3 GET counts
+	// aggregate across the reader fleet.
+	readerS3 := newVFSCountingClient(newS3Client(cfg, cfg.S3Prefix, 0, 0))
+	logWatcher := newVFSHydrationLogWatcher(
+		slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}),
+	)
+	vfsLogger := slog.New(logWatcher)
+	hydrationPath := filepath.Join(cfg.WorkDir, "hydrated-verify.db")
+
+	var registerVFSMu sync.Mutex
+	openVFSReader := func(label, hydPath string, logger *slog.Logger) (*sql.DB, error) {
+		v := litestream.NewVFS(readerS3, logger)
+		v.HydrationEnabled = true
+		v.HydrationPath = hydPath
+		v.PollInterval = 200 * time.Millisecond
+		name := fmt.Sprintf("litestream-soak-vfs-%s-%d", label, time.Now().UnixNano())
+		registerVFSMu.Lock()
+		err := sqlite3vfs.RegisterVFS(name, v)
+		registerVFSMu.Unlock()
+		if err != nil {
+			return nil, fmt.Errorf("register vfs %s: %w", label, err)
+		}
+		db, err := sql.Open("sqlite3", fmt.Sprintf("file:replica-%s.db?vfs=%s&mode=ro", label, name))
+		if err != nil {
+			return nil, err
+		}
+		db.SetMaxOpenConns(1)
+		if _, err := db.ExecContext(ctx, "PRAGMA cache_size=-512; PRAGMA mmap_size=0;"); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		return db, nil
+	}
+
+	verifyReader, err := openVFSReader("verify", hydrationPath, vfsLogger)
+	if err != nil {
+		return res, fmt.Errorf("open verify vfs reader: %w", err)
+	}
+	defer verifyReader.Close()
+
+	// Wait for initial hydration to complete.
+	hydrateStart := time.Now()
+	hydrateDeadline := time.Now().Add(2 * time.Minute)
+	for !logWatcher.state.hydrationDone.Load() {
+		if time.Now().After(hydrateDeadline) {
+			return res, fmt.Errorf("vfs hydration did not complete within 2m")
+		}
+		var one int
+		_ = verifyReader.QueryRowContext(ctx, "SELECT 1").Scan(&one)
+		time.Sleep(150 * time.Millisecond)
+	}
+	initialHydrationMS := float64(time.Since(hydrateStart).Milliseconds())
+
+	// Start 2 concurrent long-lived SQLite VFS readers holding LockShared during polls/fetches.
+	readerCtx, cancelReaders := context.WithCancel(ctx)
+	defer cancelReaders()
+
+	var (
+		readerErrMu   sync.Mutex
+		readerErrs    []string
+		latencyMu     sync.Mutex
+		querySamples  []time.Duration
+		concurrentOps atomic.Int64
+		readerWG      sync.WaitGroup
+	)
+	recordReaderErr := func(msg string) {
+		readerErrMu.Lock()
+		if len(readerErrs) < 20 {
+			readerErrs = append(readerErrs, msg)
+		}
+		readerErrMu.Unlock()
+	}
+
+	for rIdx := 0; rIdx < 2; rIdx++ {
+		rIdx := rIdx
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			rdb, err := openVFSReader(
+				fmt.Sprintf("concurrent-%d", rIdx),
+				filepath.Join(cfg.WorkDir, fmt.Sprintf("hydrated-reader-%d.db", rIdx)),
+				slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelWarn})),
+			)
+			if err != nil {
+				recordReaderErr(fmt.Sprintf("reader-%d open: %v", rIdx, err))
+				return
+			}
+			defer rdb.Close()
+
+			var lastMaxSeq int64
+			for readerCtx.Err() == nil {
+				tx, err := rdb.BeginTx(readerCtx, &sql.TxOptions{ReadOnly: true})
+				if err != nil {
+					if readerCtx.Err() != nil {
+						return
+					}
+					recordReaderErr(fmt.Sprintf("reader-%d begin: %v", rIdx, err))
+					return
+				}
+				qStart := time.Now()
+				var count1, maxSeq1, sumSeq1 int64
+				err = tx.QueryRowContext(readerCtx, "SELECT count(*), max(seq), sum(seq) FROM vfs_data").Scan(&count1, &maxSeq1, &sumSeq1)
+				qDur := time.Since(qStart)
+				if err != nil {
+					_ = tx.Rollback()
+					if readerCtx.Err() != nil {
+						return
+					}
+					recordReaderErr(fmt.Sprintf("reader-%d read1: %v", rIdx, err))
+					return
+				}
+				latencyMu.Lock()
+				querySamples = append(querySamples, qDur)
+				latencyMu.Unlock()
+
+				if maxSeq1 < lastMaxSeq {
+					_ = tx.Rollback()
+					recordReaderErr(fmt.Sprintf("reader-%d monotonic seq regression: %d < %d", rIdx, maxSeq1, lastMaxSeq))
+					return
+				}
+				lastMaxSeq = maxSeq1
+
+				// Hold LockShared across at least one remote poll interval (200ms) and re-read.
+				select {
+				case <-readerCtx.Done():
+					_ = tx.Rollback()
+					return
+				case <-time.After(300 * time.Millisecond):
+				}
+
+				var count2, maxSeq2, sumSeq2 int64
+				if err := tx.QueryRowContext(readerCtx, "SELECT count(*), max(seq), sum(seq) FROM vfs_data").Scan(&count2, &maxSeq2, &sumSeq2); err != nil {
+					_ = tx.Rollback()
+					if readerCtx.Err() != nil {
+						return
+					}
+					recordReaderErr(fmt.Sprintf("reader-%d read2: %v", rIdx, err))
+					return
+				}
+				if count1 != count2 || maxSeq1 != maxSeq2 || sumSeq1 != sumSeq2 {
+					_ = tx.Rollback()
+					recordReaderErr(fmt.Sprintf("reader-%d snapshot drift inside LockShared: (%d,%d,%d) != (%d,%d,%d)", rIdx, count1, maxSeq1, sumSeq1, count2, maxSeq2, sumSeq2))
+					return
+				}
+				_ = tx.Commit()
+				concurrentOps.Add(1)
+			}
+		}()
+	}
+
+	// Verification helper run at the end of every phase.
+	var (
+		lastVerifiedSeq int64
+		catchUpSamples  []time.Duration
+		rssSamples      []int64
+		fdSamples       []int
+		verifyCycles    int
+	)
+	verifyAtBoundary := func(phase string) error {
+		if err := lsDB.SyncAndWait(ctx); err != nil {
+			return fmt.Errorf("%s sync: %w", phase, err)
+		}
+		var primaryCount, primaryMaxSeq, primarySumSeq, primaryPageCount, primaryPageSize int64
+		if err := writerDB.QueryRowContext(ctx, "SELECT count(*), max(seq), sum(seq) FROM vfs_data").Scan(&primaryCount, &primaryMaxSeq, &primarySumSeq); err != nil {
+			return fmt.Errorf("%s primary vfs_data: %w", phase, err)
+		}
+		if err := writerDB.QueryRowContext(ctx, "PRAGMA page_count").Scan(&primaryPageCount); err != nil {
+			return fmt.Errorf("%s primary page_count: %w", phase, err)
+		}
+		if err := writerDB.QueryRowContext(ctx, "PRAGMA page_size").Scan(&primaryPageSize); err != nil {
+			return fmt.Errorf("%s primary page_size: %w", phase, err)
+		}
+		var primaryShrinkCount int64
+		if err := writerDB.QueryRowContext(ctx, "SELECT count(*) FROM vfs_shrink").Scan(&primaryShrinkCount); err != nil {
+			return fmt.Errorf("%s primary vfs_shrink: %w", phase, err)
+		}
+
+		// Wait for hydrated VFS reader to catch up to primaryMaxSeq and primaryPageCount.
+		waitStart := time.Now()
+		deadline := time.Now().Add(90 * time.Second)
+		var vfsCount, vfsMaxSeq, vfsSumSeq, vfsPageCount, vfsPageSize, vfsShrinkCount int64
+		for {
+			qStart := time.Now()
+			err := verifyReader.QueryRowContext(ctx, "SELECT count(*), max(seq), sum(seq) FROM vfs_data").Scan(&vfsCount, &vfsMaxSeq, &vfsSumSeq)
+			qDur := time.Since(qStart)
+			if err != nil {
+				return fmt.Errorf("%s vfs query: %w", phase, err)
+			}
+			latencyMu.Lock()
+			querySamples = append(querySamples, qDur)
+			latencyMu.Unlock()
+
+			if err := verifyReader.QueryRowContext(ctx, "PRAGMA page_count").Scan(&vfsPageCount); err != nil {
+				return fmt.Errorf("%s vfs page_count: %w", phase, err)
+			}
+			if err := verifyReader.QueryRowContext(ctx, "SELECT count(*) FROM vfs_shrink").Scan(&vfsShrinkCount); err != nil {
+				return fmt.Errorf("%s vfs shrink count: %w", phase, err)
+			}
+			if vfsMaxSeq >= primaryMaxSeq && vfsPageCount == primaryPageCount && vfsShrinkCount == primaryShrinkCount {
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("%s vfs catch-up timeout: seq=%d/%d page_count=%d/%d shrink=%d/%d",
+					phase, vfsMaxSeq, primaryMaxSeq, vfsPageCount, primaryPageCount, vfsShrinkCount, primaryShrinkCount)
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		catchUpSamples = append(catchUpSamples, time.Since(waitStart))
+
+		if vfsMaxSeq < lastVerifiedSeq {
+			return fmt.Errorf("%s monotonic sequence regression: %d < %d", phase, vfsMaxSeq, lastVerifiedSeq)
+		}
+		lastVerifiedSeq = vfsMaxSeq
+
+		if vfsCount != primaryCount || vfsMaxSeq != primaryMaxSeq || vfsSumSeq != primarySumSeq {
+			return fmt.Errorf("%s vfs_data mismatch: vfs=(%d,%d,%d) primary=(%d,%d,%d)",
+				phase, vfsCount, vfsMaxSeq, vfsSumSeq, primaryCount, primaryMaxSeq, primarySumSeq)
+		}
+
+		// PRAGMA integrity_check == ok on hydrated VFS reads.
+		var integrity string
+		if err := verifyReader.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil {
+			return fmt.Errorf("%s vfs integrity_check: %w", phase, err)
+		}
+		if integrity != "ok" {
+			return fmt.Errorf("%s vfs integrity_check = %q, want ok", phase, integrity)
+		}
+
+		// FileSize consistency check: page_count * page_size == hydrated file size.
+		if err := verifyReader.QueryRowContext(ctx, "PRAGMA page_size").Scan(&vfsPageSize); err != nil {
+			return fmt.Errorf("%s vfs page_size: %w", phase, err)
+		}
+		expectedBytes := primaryPageCount * primaryPageSize
+		if vfsPageCount*vfsPageSize != expectedBytes {
+			return fmt.Errorf("%s vfs FileSize mismatch: %d != %d", phase, vfsPageCount*vfsPageSize, expectedBytes)
+		}
+		if info, err := os.Stat(hydrationPath); err == nil {
+			if info.Size() != expectedBytes {
+				return fmt.Errorf("%s hydrated file size mismatch (possible resurrected tail pages): on_disk=%d expected=%d", phase, info.Size(), expectedBytes)
+			}
+		}
+
+		rss, fds := sampleSelfRSSAndFDs()
+		rssSamples = append(rssSamples, rss)
+		fdSamples = append(fdSamples, fds)
+		verifyCycles++
+		return nil
+	}
+
+	if err := verifyAtBoundary("initial"); err != nil {
+		return res, err
+	}
+
+	// Phase 1: Sparse writes (few pages per LTX file -> per-page ranged reads).
+	sparseBefore := readerS3.Snapshot()
+	sparseSteps := intEnv("SOAK_VFS_SPARSE_STEPS", 16)
+	for i := 0; i < sparseSteps; i++ {
+		targetID := (i % totalRows) + 1
+		if _, err := writerDB.ExecContext(ctx,
+			`UPDATE vfs_data SET seq = (SELECT max(seq) + 1 FROM vfs_data), kind = 'sparse', payload = randomblob(?) WHERE id = ?`,
+			payloadSize, targetID,
+		); err != nil {
+			return res, fmt.Errorf("sparse write %d: %w", i, err)
+		}
+		if err := lsDB.SyncAndWait(ctx); err != nil {
+			return res, fmt.Errorf("sparse sync %d: %w", i, err)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if err := verifyAtBoundary("sparse"); err != nil {
+		return res, err
+	}
+	sparseDelta := readerS3.Snapshot().Delta(sparseBefore)
+
+	// Phase 2: Dense bursts (many pages changed per LTX file -> triggers #1395 >=50% whole-file streaming).
+	denseBefore := readerS3.Snapshot()
+	denseBursts := intEnv("SOAK_VFS_DENSE_BURSTS", 6)
+	for b := 0; b < denseBursts; b++ {
+		tx, err := writerDB.BeginTx(ctx, nil)
+		if err != nil {
+			return res, fmt.Errorf("dense begin %d: %w", b, err)
+		}
+		var maxSeq int64
+		if err := tx.QueryRowContext(ctx, "SELECT max(seq) FROM vfs_data").Scan(&maxSeq); err != nil {
+			_ = tx.Rollback()
+			return res, fmt.Errorf("dense max seq %d: %w", b, err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE vfs_data SET seq = ? + id, kind = 'dense', payload = randomblob(?)`,
+			maxSeq, payloadSize,
+		); err != nil {
+			_ = tx.Rollback()
+			return res, fmt.Errorf("dense update %d: %w", b, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return res, fmt.Errorf("dense commit %d: %w", b, err)
+		}
+		if err := lsDB.SyncAndWait(ctx); err != nil {
+			return res, fmt.Errorf("dense sync %d: %w", b, err)
+		}
+		if err := verifyAtBoundary(fmt.Sprintf("dense-%d", b+1)); err != nil {
+			return res, err
+		}
+	}
+	denseDelta := readerS3.Snapshot().Delta(denseBefore)
+
+	// Phase 3: Safe fallback to remote reads when an apply/network error occurs.
+	fallbackClient := newVFSCountingClient(newS3Client(cfg, cfg.S3Prefix, 0, 0))
+	fallbackWatcher := newVFSHydrationLogWatcher(
+		slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}),
+	)
+	fallbackVFS := litestream.NewVFS(fallbackClient, slog.New(fallbackWatcher))
+	fallbackVFS.HydrationEnabled = true
+	fallbackVFS.HydrationPath = filepath.Join(cfg.WorkDir, "hydrated-fallback.db")
+	fallbackVFS.PollInterval = 200 * time.Millisecond
+	fallbackName := fmt.Sprintf("litestream-soak-vfs-fb-%d", time.Now().UnixNano())
+	registerVFSMu.Lock()
+	regErr := sqlite3vfs.RegisterVFS(fallbackName, fallbackVFS)
+	registerVFSMu.Unlock()
+	if regErr != nil {
+		return res, fmt.Errorf("register fallback vfs: %w", regErr)
+	}
+	fbDB, err := sql.Open("sqlite3", fmt.Sprintf("file:replica-fb.db?vfs=%s&mode=ro", fallbackName))
+	if err != nil {
+		return res, fmt.Errorf("open fallback vfs reader: %w", err)
+	}
+	defer fbDB.Close()
+	fbDB.SetMaxOpenConns(1)
+
+	fbDeadline := time.Now().Add(90 * time.Second)
+	for !fallbackWatcher.state.hydrationDone.Load() {
+		if time.Now().After(fbDeadline) {
+			return res, fmt.Errorf("fallback reader hydration did not complete")
+		}
+		var one int
+		_ = fbDB.QueryRowContext(ctx, "SELECT 1").Scan(&one)
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	// Inject enough consecutive OpenLTXFile errors (pageFetchRetryAttempts=6)
+	// to exhaust retries on hydration apply, forcing the VFS to disable
+	// hydrated reads and fall back to remote reads. Subsequent remote reads
+	// then succeed and must return integrity=ok and the new sequence number.
+	fallbackClient.injectFailRemaining.Store(8)
+	if _, err := writerDB.ExecContext(ctx,
+		`UPDATE vfs_data SET seq = (SELECT max(seq) + 1 FROM vfs_data), kind = 'fallback-check', payload = randomblob(?) WHERE id = 1`,
+		payloadSize,
+	); err != nil {
+		return res, fmt.Errorf("fallback write: %w", err)
+	}
+	if err := lsDB.SyncAndWait(ctx); err != nil {
+		return res, fmt.Errorf("fallback sync: %w", err)
+	}
+	var expectedFallbackSeq int64
+	if err := writerDB.QueryRowContext(ctx, "SELECT max(seq) FROM vfs_data").Scan(&expectedFallbackSeq); err != nil {
+		return res, fmt.Errorf("fallback primary seq: %w", err)
+	}
+
+	fbVerifyDeadline := time.Now().Add(60 * time.Second)
+	fallbackVerified := false
+	var lastFBSeq int64
+	var lastFBErr error
+	for time.Now().Before(fbVerifyDeadline) {
+		var gotSeq int64
+		err := fbDB.QueryRowContext(ctx, "SELECT max(seq) FROM vfs_data").Scan(&gotSeq)
+		lastFBSeq = gotSeq
+		lastFBErr = err
+		if err == nil && gotSeq >= expectedFallbackSeq {
+			var integrity string
+			if ierr := fbDB.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); ierr == nil && integrity == "ok" {
+				fallbackVerified = true
+				break
+			} else if ierr != nil {
+				lastFBErr = ierr
+			} else {
+				lastFBErr = fmt.Errorf("integrity_check=%q", integrity)
+			}
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if !fallbackVerified || fallbackWatcher.state.hydrationFallback.Load() == 0 {
+		return res, fmt.Errorf("fallback reader failed to safely disable hydration and serve seq %d after injected error (injected=%d, last_seq=%d, last_err=%v, fallback_logs=%d)",
+			expectedFallbackSeq, fallbackClient.injectedFailures.Load(), lastFBSeq, lastFBErr, fallbackWatcher.state.hydrationFallback.Load())
+	}
+
+	// Phase 4: Periodic DELETE + VACUUM shrink-then-regrow cycles (plus active compaction & L0 retention).
+	shrinkCycles := intEnv("SOAK_VFS_SHRINK_CYCLES", 2)
+	for sc := 0; sc < shrinkCycles; sc++ {
+		growSQL := fmt.Sprintf(
+			"WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s WHERE n < %d) INSERT OR REPLACE INTO vfs_shrink(id, generation, payload) SELECT n, %d, randomblob(%d) FROM s",
+			1024, sc+1, payloadSize,
+		)
+		if _, err := writerDB.ExecContext(ctx, growSQL); err != nil {
+			return res, fmt.Errorf("shrink-grow %d: %w", sc, err)
+		}
+		if err := verifyAtBoundary(fmt.Sprintf("shrink-grow-%d", sc+1)); err != nil {
+			return res, err
+		}
+
+		if _, err := writerDB.ExecContext(ctx, "DELETE FROM vfs_shrink WHERE id > 16"); err != nil {
+			return res, fmt.Errorf("shrink-delete %d: %w", sc, err)
+		}
+		if _, err := writerDB.ExecContext(ctx, "VACUUM"); err != nil {
+			return res, fmt.Errorf("shrink-vacuum %d: %w", sc, err)
+		}
+		if err := verifyAtBoundary(fmt.Sprintf("shrink-vacuum-%d", sc+1)); err != nil {
+			return res, err
+		}
+	}
+
+	// Stop concurrent readers and check for any errors.
+	cancelReaders()
+	readerWG.Wait()
+	readerErrMu.Lock()
+	errsCopy := slices.Clone(readerErrs)
+	readerErrMu.Unlock()
+	if len(errsCopy) > 0 {
+		return res, fmt.Errorf("concurrent reader errors (%d): %s", len(errsCopy), strings.Join(errsCopy, "; "))
+	}
+
+	totalS3 := readerS3.Snapshot()
+	p50, p95, p99 := vfsQuantilesMS(querySamples)
+	lagP50, lagP95, lagP99 := vfsQuantilesMS(catchUpSamples)
+
+	var rssStart, rssPeak, rssEnd int64
+	var fdStart, fdPeak, fdEnd int
+	if len(rssSamples) > 0 {
+		rssStart, rssEnd = rssSamples[0], rssSamples[len(rssSamples)-1]
+		for _, v := range rssSamples {
+			if v > rssPeak {
+				rssPeak = v
+			}
+		}
+	}
+	if len(fdSamples) > 0 {
+		fdStart, fdEnd = fdSamples[0], fdSamples[len(fdSamples)-1]
+		for _, v := range fdSamples {
+			if v > fdPeak {
+				fdPeak = v
+			}
+		}
+	}
+
+	// Collect replica LTX level inventory to confirm L0->L1->L2->L9 compaction occurred.
+	files := make(map[string][]fileInfo)
+	for _, lvl := range []int{0, 1, 2, 3, 9} {
+		if infos, err := listLTXFiles(ctx, writerS3, lvl); err == nil && len(infos) > 0 {
+			files[fmt.Sprintf("L%d", lvl)] = encodeFiles(infos)
+		}
+	}
+
+	res.Pass = true
+	res.Outcome = "passed"
+	res.Files = files
+	res.Stats = map[string]any{
+		"verify_cycles":               verifyCycles,
+		"concurrent_reader_txns":      concurrentOps.Load(),
+		"initial_hydration_ms":        initialHydrationMS,
+		"s3_gets_total":               totalS3.TotalGETs,
+		"s3_gets_whole_file":          totalS3.WholeFileGETs,
+		"s3_gets_ranged":              totalS3.RangedGETs,
+		"s3_distinct_ltx_files":       totalS3.DistinctFiles,
+		"s3_gets_per_ltx_avg":         totalS3.AvgPerLTX,
+		"s3_gets_per_ltx_max":         totalS3.MaxPerLTX,
+		"s3_bytes_read":               totalS3.BytesRead,
+		"sparse_phase_gets":           sparseDelta,
+		"dense_phase_gets":            denseDelta,
+		"query_latency_p50_ms":        p50,
+		"query_latency_p95_ms":        p95,
+		"query_latency_p99_ms":        p99,
+		"query_samples":               len(querySamples),
+		"catchup_lag_p50_ms":          lagP50,
+		"catchup_lag_p95_ms":          lagP95,
+		"catchup_lag_p99_ms":          lagP99,
+		"rss_start_bytes":             rssStart,
+		"rss_peak_bytes":              rssPeak,
+		"rss_end_bytes":               rssEnd,
+		"fds_start":                   fdStart,
+		"fds_peak":                    fdPeak,
+		"fds_end":                     fdEnd,
+		"fallback_injected_errors":    fallbackClient.injectedFailures.Load(),
+		"fallback_log_events":         fallbackWatcher.state.hydrationFallback.Load(),
+		"fallback_verified":           fallbackVerified,
+		"hydration_errors_unexpected": logWatcher.state.hydrationErrors.Load(),
+	}
+	if logWatcher.state.hydrationErrors.Load() > 0 {
+		res.Pass = false
+		res.Error = fmt.Sprintf("unexpected hydration errors during soak: %d", logWatcher.state.hydrationErrors.Load())
+	}
+	if maxDensePerLTX := intEnv("SOAK_VFS_MAX_DENSE_GETS_PER_LTX", 0); maxDensePerLTX > 0 && denseDelta.AvgPerLTX > float64(maxDensePerLTX) {
+		res.Pass = false
+		res.Error = fmt.Sprintf("dense phase GET amplification exceeded cap: avg_gets_per_ltx=%.2f > max=%d", denseDelta.AvgPerLTX, maxDensePerLTX)
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		res.Pass = false
+		res.Error = "context deadline exceeded"
+	}
+	return res, nil
+}

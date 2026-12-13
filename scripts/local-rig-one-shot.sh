@@ -13,7 +13,7 @@ if [ -z "$scenario" ]; then
 fi
 
 case "$scenario" in
-  offline-backlog|compaction-source-stream-drop|uploadpart-retry-quota|provider-http-408|provider-request-canceled|constrained-disk|l0-gap-heal|compaction-after-snapshot|page-index-spill|snapshot-compaction-overlap|restore-retention-race) ;;
+  offline-backlog|compaction-source-stream-drop|uploadpart-retry-quota|provider-http-408|provider-request-canceled|constrained-disk|l0-gap-heal|compaction-after-snapshot|page-index-spill|snapshot-compaction-overlap|restore-retention-race|vfs-hydration) ;;
   *)
     printf 'unknown scenario: %s\n' "$scenario" >&2
     exit 2
@@ -70,6 +70,8 @@ cp "$root/scripts/local-rig-one-shot/main.go.tmpl" "$mod_dir/main.go"
 cp "$root/scripts/local-rig-one-shot/main_test.go.tmpl" "$mod_dir/main_test.go"
 cp "$root/scripts/local-rig-one-shot/recovery.go.tmpl" "$mod_dir/recovery.go"
 cp "$root/scripts/local-rig-one-shot/recovery_test.go.tmpl" "$mod_dir/recovery_test.go"
+cp "$root/scripts/local-rig-one-shot/vfs_hydration.go.tmpl" "$mod_dir/vfs_hydration.go"
+cp "$root/scripts/local-rig-one-shot/vfs_hydration_stub.go.tmpl" "$mod_dir/vfs_hydration_stub.go"
 cat >"$mod_dir/go.mod" <<EOF
 module github.com/corylanou/litestream-soak/local-rig-one-shot
 
@@ -82,10 +84,16 @@ replace github.com/benbjohnson/litestream => $src_dir
 replace github.com/corylanou/litestream-soak => $root
 EOF
 
+go_tags_args=()
+if [ "$scenario" = "vfs-hydration" ]; then
+  export CGO_ENABLED=1
+  go_tags_args=(-tags vfs)
+fi
+
 (
   cd "$mod_dir"
   go mod tidy
-  go test .
+  go test ${go_tags_args[@]+"${go_tags_args[@]}"} .
 )
 
 if [ "$scenario" != "constrained-disk" ] && [ "${ONE_SHOT_PROVIDER_CLASS:-local-emulator}" = "local-emulator" ] && [ "${ONE_SHOT_SKIP_EMULATOR_START:-0}" != "1" ]; then
@@ -107,7 +115,7 @@ run_host() {
     cd "$mod_dir"
     AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-minioadmin}" \
       AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-minioadmin}" \
-      go run . \
+      go run ${go_tags_args[@]+"${go_tags_args[@]}"} . \
       --scenario "$scenario" \
       --litestream-ref "$ref" \
       --litestream-sha "$sha" \

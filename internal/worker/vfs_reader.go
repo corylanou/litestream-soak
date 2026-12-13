@@ -87,12 +87,20 @@ func (c Config) vfsExtension() string {
 // readers never share a hydrated copy. The reader never routes through the
 // S3 fault proxy: it reads the replica the way a user's VFS would.
 func (c Config) vfsSessionSpec(name string) vfsSessionSpec {
+	return c.vfsSessionSpecWithEndpoint(name, "")
+}
+
+func (c Config) vfsSessionSpecWithEndpoint(name, endpointOverride string) vfsSessionSpec {
 	dir := c.vfsDir(name)
 	env := os.Environ()
 	if c.ReplicaType == "s3" {
 		env = c.s3CommandEnv("")
-		if strings.TrimSpace(c.S3Endpoint) != "" {
-			env = setCommandEnv(env, "LITESTREAM_S3_ENDPOINT", c.S3Endpoint)
+		endpoint := strings.TrimSpace(endpointOverride)
+		if endpoint == "" {
+			endpoint = strings.TrimSpace(c.S3Endpoint)
+		}
+		if endpoint != "" {
+			env = setCommandEnv(env, "LITESTREAM_S3_ENDPOINT", endpoint)
 		}
 	}
 	env = setCommandEnv(env, "LITESTREAM_REPLICA_URL", c.ReplicaURL())
@@ -382,6 +390,44 @@ func (s *vfsSession) logTail() string {
 		return ""
 	}
 	return tailString(string(body), vfsLogTail)
+}
+
+func (s *vfsSession) hydratedFileSize() (int64, error) {
+	info, err := os.Stat(filepath.Join(s.dir, vfsHydrationFile))
+	if err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
+}
+
+func (s *vfsSession) resourceUsage() (rssBytes int64, openFDs int) {
+	if s == nil || s.cmd == nil || s.cmd.Process == nil || !s.alive() {
+		return 0, 0
+	}
+	return sampleProcessResources(s.cmd.Process.Pid)
+}
+
+func sampleProcessResources(pid int) (rssBytes int64, openFDs int) {
+	if pid <= 0 {
+		return 0, 0
+	}
+	if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid)); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(line, "VmRSS:") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 {
+					if kb, err := strconv.ParseInt(fields[1], 10, 64); err == nil {
+						rssBytes = kb * 1024
+					}
+				}
+				break
+			}
+		}
+	}
+	if entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid)); err == nil {
+		openFDs = len(entries)
+	}
+	return rssBytes, openFDs
 }
 
 func (s *vfsSession) close() {

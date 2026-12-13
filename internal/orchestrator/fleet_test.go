@@ -672,7 +672,7 @@ func TestDefaultMainFleetExcludesFixtureSensitiveFaultProfiles(t *testing.T) {
 	}
 }
 
-func TestDefaultMainFleetIsTwoSentinels(t *testing.T) {
+func TestDefaultMainFleetIsThreeSentinels(t *testing.T) {
 	spec := DefaultMainFleet()
 	got := make([]string, 0, len(spec.Workers))
 	byName := map[string]DesiredWorker{}
@@ -680,7 +680,7 @@ func TestDefaultMainFleetIsTwoSentinels(t *testing.T) {
 		got = append(got, worker.Name)
 		byName[worker.Name] = worker
 	}
-	want := []string{"worker-main-sentinel-single", "worker-main-sentinel-manydb"}
+	want := []string{"worker-main-sentinel-single", "worker-main-sentinel-manydb", "worker-main-sentinel-vfs"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("DefaultMainFleet() workers = %v, want %v", got, want)
 	}
@@ -688,9 +688,11 @@ func TestDefaultMainFleetIsTwoSentinels(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		profile string
+		cpus    int
 	}{
-		{name: "worker-main-sentinel-single", profile: "sentinel-single"},
-		{name: "worker-main-sentinel-manydb", profile: "sentinel-manydb"},
+		{name: "worker-main-sentinel-single", profile: "sentinel-single", cpus: 1},
+		{name: "worker-main-sentinel-manydb", profile: "sentinel-manydb", cpus: 1},
+		{name: "worker-main-sentinel-vfs", profile: "sentinel-vfs", cpus: 2},
 	} {
 		worker := byName[tc.name]
 		if worker.WorkerID != tc.name || worker.Source != "main" || worker.GitSHA != "main" {
@@ -702,8 +704,8 @@ func TestDefaultMainFleetIsTwoSentinels(t *testing.T) {
 		if worker.Region != "ord" {
 			t.Fatalf("%s Region = %q, want ord", tc.name, worker.Region)
 		}
-		if worker.Workload.CPUs != 1 || worker.Workload.MemoryMB != 2048 {
-			t.Fatalf("%s CPUs/MemoryMB = %d/%d, want 1/2048", tc.name, worker.Workload.CPUs, worker.Workload.MemoryMB)
+		if worker.Workload.CPUs != tc.cpus || worker.Workload.MemoryMB != 2048 {
+			t.Fatalf("%s CPUs/MemoryMB = %d/%d, want %d/2048", tc.name, worker.Workload.CPUs, worker.Workload.MemoryMB, tc.cpus)
 		}
 		if worker.VolumeSizeGB != 10 || worker.Workload.VolumeSizeGB != 10 {
 			t.Fatalf("%s volume = %d/%d, want 10/10", tc.name, worker.VolumeSizeGB, worker.Workload.VolumeSizeGB)
@@ -734,6 +736,14 @@ func TestDefaultMainFleetIsTwoSentinels(t *testing.T) {
 	if many.S3FaultProxyEnabled {
 		t.Fatal("sentinel-manydb S3FaultProxyEnabled = true, want false by default: the observe proxy is opt-in")
 	}
+
+	vfs := byName["worker-main-sentinel-vfs"].Workload
+	if !vfs.VFSReaderCheck || !vfs.LTXCoverageCheck || !vfs.ReplicaLevelReporting {
+		t.Fatalf("sentinel-vfs flags = vfs:%v coverage:%v levels:%v, want all true", vfs.VFSReaderCheck, vfs.LTXCoverageCheck, vfs.ReplicaLevelReporting)
+	}
+	if vfs.L1CompactionInterval != "30s" || vfs.L2CompactionInterval != "2m" || vfs.L3CompactionInterval != "10m" || vfs.L0Retention != "3m" {
+		t.Fatalf("sentinel-vfs compaction/retention = %q/%q/%q/%q", vfs.L1CompactionInterval, vfs.L2CompactionInterval, vfs.L3CompactionInterval, vfs.L0Retention)
+	}
 }
 
 func TestDefaultMainFleetIgnoresManyDBTierFlags(t *testing.T) {
@@ -742,8 +752,8 @@ func TestDefaultMainFleetIgnoresManyDBTierFlags(t *testing.T) {
 	t.Setenv("SOAK_ENABLE_MANY_DB_1000", "true")
 
 	for _, spec := range []FleetSpec{DefaultMainFleet(), DefaultFleetForSource("pr-1221", "soak-sha", "litestream-sha")} {
-		if len(spec.Workers) != 2 {
-			t.Fatalf("fleet with many-db tier flags has %d workers, want 2", len(spec.Workers))
+		if len(spec.Workers) != 3 {
+			t.Fatalf("fleet with many-db tier flags has %d workers, want 3", len(spec.Workers))
 		}
 		for _, worker := range spec.Workers {
 			if strings.HasPrefix(worker.ProfileName, "many-dbs-") {
@@ -782,7 +792,7 @@ func TestDefaultFleetForSourceRewritesSentinelWorkers(t *testing.T) {
 		}
 		got = append(got, worker.Name)
 	}
-	want := []string{"worker-pr-1221-sentinel-single", "worker-pr-1221-sentinel-manydb"}
+	want := []string{"worker-pr-1221-sentinel-single", "worker-pr-1221-sentinel-manydb", "worker-pr-1221-sentinel-vfs"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("DefaultFleetForSource() workers = %v, want %v", got, want)
 	}

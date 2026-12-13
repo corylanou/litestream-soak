@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -81,6 +82,46 @@ type s3FaultProxy struct {
 	bytesReceived          map[string]uint64
 	levelPuts              map[string]uint64
 	levelPutBytes          map[string]uint64
+	ltxGetTotal            uint64
+	ltxGetWhole            uint64
+	ltxGetRanged           uint64
+	ltxGetBytes            uint64
+	ltxGetMaxPerKey        uint64
+	ltxGetDistinct         uint64
+	ltxGetByKey            map[string]uint64
+}
+
+type s3ProxyLTXGetStats struct {
+	TotalGETs        uint64
+	WholeFileGETs    uint64
+	RangedGETs       uint64
+	DistinctLTXFiles uint64
+	MaxGETsPerLTX    uint64
+	BytesReceived    uint64
+}
+
+func (s s3ProxyLTXGetStats) AvgGETsPerLTX() float64 {
+	if s.DistinctLTXFiles == 0 {
+		return 0
+	}
+	return float64(s.TotalGETs) / float64(s.DistinctLTXFiles)
+}
+
+func (s s3ProxyLTXGetStats) Delta(prev s3ProxyLTXGetStats) s3ProxyLTXGetStats {
+	delta := func(cur, old uint64) uint64 {
+		if cur >= old {
+			return cur - old
+		}
+		return cur
+	}
+	return s3ProxyLTXGetStats{
+		TotalGETs:        delta(s.TotalGETs, prev.TotalGETs),
+		WholeFileGETs:    delta(s.WholeFileGETs, prev.WholeFileGETs),
+		RangedGETs:       delta(s.RangedGETs, prev.RangedGETs),
+		DistinctLTXFiles: delta(s.DistinctLTXFiles, prev.DistinctLTXFiles),
+		MaxGETsPerLTX:    s.MaxGETsPerLTX,
+		BytesReceived:    delta(s.BytesReceived, prev.BytesReceived),
+	}
 }
 
 type s3ProxyRequestCounters struct {
@@ -196,6 +237,7 @@ func (p *s3FaultProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.recordRequest(operation, sent, counted.n.Load())
 			if aborted == nil {
 				p.recordUpload(r, sent, counted.status(), counted.completionSucceeded())
+				p.recordLTXGet(r, counted.n.Load(), counted.status())
 			}
 			if aborted != nil {
 				panic(aborted)
@@ -274,6 +316,63 @@ func (p *s3FaultProxy) RequestCounters() s3ProxyRequestCounters {
 		BytesReceived: maps.Clone(p.bytesReceived),
 		LevelPuts:     maps.Clone(p.levelPuts),
 		LevelPutBytes: maps.Clone(p.levelPutBytes),
+	}
+}
+
+const maxS3ProxyLTXGetKeys = 50000
+
+func (p *s3FaultProxy) LTXGetStats() s3ProxyLTXGetStats {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return s3ProxyLTXGetStats{
+		TotalGETs:        p.ltxGetTotal,
+		WholeFileGETs:    p.ltxGetWhole,
+		RangedGETs:       p.ltxGetRanged,
+		DistinctLTXFiles: p.ltxGetDistinct,
+		MaxGETsPerLTX:    p.ltxGetMaxPerKey,
+		BytesReceived:    p.ltxGetBytes,
+	}
+}
+
+func (p *s3FaultProxy) recordLTXGet(r *http.Request, received int64, status int) {
+	if r.Method != http.MethodGet || status < 200 || status > 299 || isS3ListRequest(r) {
+		return
+	}
+	if !ltxObjectNameRe.MatchString(path.Base(r.URL.Path)) {
+		return
+	}
+	ranged := strings.TrimSpace(r.Header.Get("Range")) != ""
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.ltxGetTotal++
+	if ranged {
+		p.ltxGetRanged++
+	} else {
+		p.ltxGetWhole++
+	}
+	if received > 0 {
+		p.ltxGetBytes += uint64(received)
+	}
+	if p.ltxGetByKey == nil {
+		p.ltxGetByKey = make(map[string]uint64)
+	}
+	if count, ok := p.ltxGetByKey[r.URL.Path]; ok {
+		count++
+		p.ltxGetByKey[r.URL.Path] = count
+		if count > p.ltxGetMaxPerKey {
+			p.ltxGetMaxPerKey = count
+		}
+		return
+	}
+	if len(p.ltxGetByKey) >= maxS3ProxyLTXGetKeys {
+		// Roll over the per-key map to bound memory while continuing to
+		// count distinct LTX keys without freezing DistinctLTXFiles.
+		clear(p.ltxGetByKey)
+	}
+	p.ltxGetByKey[r.URL.Path] = 1
+	p.ltxGetDistinct++
+	if p.ltxGetMaxPerKey == 0 {
+		p.ltxGetMaxPerKey = 1
 	}
 }
 

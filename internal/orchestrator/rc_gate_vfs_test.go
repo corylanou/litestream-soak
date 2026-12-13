@@ -100,8 +100,9 @@ func TestGateVFSProfileIsOptIn(t *testing.T) {
 		t.Fatalf("explicit ledger with workers = %v", scenarios)
 	}
 	for _, desired := range DefaultFleetForSource("main", testGateSoakSHA, testGateCandidateSHA).Workers {
-		if desired.Workload.VFSReaderCheck {
-			t.Fatalf("%s outside a gate runs the vfs reader check", desired.WorkerID)
+		want := desired.ProfileName == "sentinel-vfs"
+		if desired.Workload.VFSReaderCheck != want {
+			t.Fatalf("%s vfs_reader_check = %v, want %v", desired.WorkerID, desired.Workload.VFSReaderCheck, want)
 		}
 	}
 }

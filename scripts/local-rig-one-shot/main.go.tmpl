@@ -128,6 +128,8 @@ func main() {
 		res, err = runOfflineBacklog(ctx, cfg)
 	case "constrained-disk":
 		res, err = runConstrainedDisk(ctx, cfg)
+	case "vfs-hydration":
+		res, err = runVFSHydration(ctx, cfg)
 	default:
 		err = fmt.Errorf("unknown scenario %q", cfg.Scenario)
 	}
@@ -154,6 +156,8 @@ func scenarioTimeout(scenario string) time.Duration {
 		return 5 * time.Minute
 	case "page-index-spill":
 		return time.Duration(intEnv("SOAK_DURATION", 180))*time.Second + 15*time.Minute
+	case "vfs-hydration":
+		return 15 * time.Minute
 	default:
 		return 3 * time.Minute
 	}

@@ -44,6 +44,36 @@ var (
 		Help: "Whether the most recent replica level listing succeeded (1) or failed and left soak_replica_ltx_* stale (0).",
 	}, []string{"worker_id", "profile", "source", "region"})
 
+	vfsS3GetsTotal = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "soak_vfs_s3_gets_total",
+		Help: "Cumulative LTX S3 GET requests issued by the VFS reader sessions.",
+	}, []string{"worker_id", "profile", "source", "region", "kind"})
+
+	vfsS3GetsPerLTXAvg = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "soak_vfs_s3_gets_per_ltx_avg",
+		Help: "Average VFS S3 GET requests per distinct LTX file fetched.",
+	}, []string{"worker_id", "profile", "source", "region"})
+
+	vfsQueryLatencyMS = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "soak_vfs_query_latency_ms",
+		Help: "VFS reader query latency in milliseconds by quantile.",
+	}, []string{"worker_id", "profile", "source", "region", "quantile"})
+
+	vfsCatchUpLagMS = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "soak_vfs_catchup_lag_ms",
+		Help: "Latest VFS hydration catch-up lag in milliseconds.",
+	}, []string{"worker_id", "profile", "source", "region"})
+
+	vfsReaderRSSBytes = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "soak_vfs_reader_rss_bytes",
+		Help: "Resident set size in bytes of the VFS reader sqlite3 process.",
+	}, []string{"worker_id", "profile", "source", "region", "session"})
+
+	vfsReaderFDs = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "soak_vfs_reader_fds",
+		Help: "Open file descriptor count of the VFS reader sqlite3 process.",
+	}, []string{"worker_id", "profile", "source", "region", "session"})
+
 	verificationTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "soak_verification_total",
 		Help: "Total number of verification cycles by result.",
@@ -477,4 +507,30 @@ func SetReplicaLevelStats(levels []replicaLevel) {
 // good values and this gauge flags them as stale.
 func SetReplicaLevelListingOK(ok bool) {
 	replicaLTXListingOK.WithLabelValues(currentMetricLabels()...).Set(boolFloat(ok))
+}
+
+// RecordVFSTelemetry publishes VFS hydration S3 GET counts, query latency
+// quantiles, catch-up lag, and reader process RSS/FD gauges.
+func RecordVFSTelemetry(session string, s3Stats s3ProxyLTXGetStats, p50MS, p95MS, p99MS, catchUpLagMS float64, rssBytes int64, openFDs int) {
+	labels := currentMetricLabels()
+	if s3Stats.TotalGETs > 0 {
+		vfsS3GetsTotal.WithLabelValues(append(append([]string(nil), labels...), "total")...).Set(float64(s3Stats.TotalGETs))
+		vfsS3GetsTotal.WithLabelValues(append(append([]string(nil), labels...), "whole")...).Set(float64(s3Stats.WholeFileGETs))
+		vfsS3GetsTotal.WithLabelValues(append(append([]string(nil), labels...), "ranged")...).Set(float64(s3Stats.RangedGETs))
+		vfsS3GetsPerLTXAvg.WithLabelValues(labels...).Set(s3Stats.AvgGETsPerLTX())
+	}
+	if p50MS > 0 || p95MS > 0 || p99MS > 0 {
+		vfsQueryLatencyMS.WithLabelValues(append(append([]string(nil), labels...), "p50")...).Set(p50MS)
+		vfsQueryLatencyMS.WithLabelValues(append(append([]string(nil), labels...), "p95")...).Set(p95MS)
+		vfsQueryLatencyMS.WithLabelValues(append(append([]string(nil), labels...), "p99")...).Set(p99MS)
+	}
+	if catchUpLagMS >= 0 {
+		vfsCatchUpLagMS.WithLabelValues(labels...).Set(catchUpLagMS)
+	}
+	if rssBytes > 0 {
+		vfsReaderRSSBytes.WithLabelValues(append(append([]string(nil), labels...), session)...).Set(float64(rssBytes))
+	}
+	if openFDs > 0 {
+		vfsReaderFDs.WithLabelValues(append(append([]string(nil), labels...), session)...).Set(float64(openFDs))
+	}
 }

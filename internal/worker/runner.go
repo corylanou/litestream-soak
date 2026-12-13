@@ -225,12 +225,17 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	}
 
 	var cacheProbe *cacheProbeWriter
+	var mutator *vfsMutator
 	var vfs *vfsReaderCheck
 	if r.vfsReaderCheckEnabled() {
 		cacheProbe = newCacheProbeWriter(r.cfg.DBPath, cacheProbeInterval)
 		cacheProbe.Start(runCtx)
 		defer cacheProbe.Stop()
+		mutator = newVFSMutator(r.cfg.DBPath, vfsMutatorInterval)
+		mutator.Start(runCtx)
+		defer mutator.Stop()
 		vfs = newVFSReaderCheck(r.cfg)
+		vfs.StartObserveProxy(runCtx)
 		vfs.useProbeWriter(cacheProbe)
 		vfs.StartSnapshotLoop(runCtx, func(result VerificationResult) { r.reportVFSResult(runCtx, result) })
 		defer vfs.Stop()
@@ -257,6 +262,9 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	}
 	if cacheProbe != nil {
 		pausers = append(pausers, cacheProbe)
+	}
+	if mutator != nil {
+		pausers = append(pausers, mutator)
 	}
 	if r.walResetCheckEnabled() {
 		walReset := newWALResetCheck(r.cfg)
