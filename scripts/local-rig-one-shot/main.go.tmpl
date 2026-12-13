@@ -435,7 +435,13 @@ func runL0GapHeal(ctx context.Context, cfg config) (result, error) {
 		_ = store.Close(context.Background())
 	}()
 
-	if err := insertRows(ctx, sqldb, 0, 64, 1024); err != nil {
+	if err := insertRows(ctx, sqldb, 0, 32, 1024); err != nil {
+		return res, err
+	}
+	if err := syncDB(ctx, db); err != nil {
+		return res, err
+	}
+	if err := insertRows(ctx, sqldb, 32, 32, 1024); err != nil {
 		return res, err
 	}
 	if err := syncDB(ctx, db); err != nil {
@@ -567,7 +573,13 @@ func runCompactionAfterSnapshot(ctx context.Context, cfg config) (result, error)
 		_ = store.Close(context.Background())
 	}()
 
-	if err := insertRows(ctx, sqldb, 0, 64, 1024); err != nil {
+	if err := insertRows(ctx, sqldb, 0, 32, 1024); err != nil {
+		return res, err
+	}
+	if err := syncDB(ctx, db); err != nil {
+		return res, err
+	}
+	if err := insertRows(ctx, sqldb, 32, 32, 1024); err != nil {
 		return res, err
 	}
 	if err := syncDB(ctx, db); err != nil {
