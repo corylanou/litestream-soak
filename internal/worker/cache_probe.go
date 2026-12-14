@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,10 +24,12 @@ const (
 	cacheProbeTable        = "cache_probe"
 	cacheProbeRows         = 2048
 	cacheProbePayloadBytes = 3500
-	cacheProbeStripes      = 16
-	cacheProbeInterval     = time.Minute
-	cacheProbeBusyTimeout  = 5 * time.Second
-	cacheProbeQuery        = "SELECT count(*), min(generation), max(generation), sum(generation) FROM " + cacheProbeTable + " NOT INDEXED"
+	cacheProbeStripes          = 16
+	cacheProbeInterval         = time.Minute
+	cacheProbeBusyTimeout      = 30 * time.Second
+	cacheProbeBusyRetryMax     = 3
+	cacheProbeBusyRetryBackoff = 500 * time.Millisecond
+	cacheProbeQuery            = "SELECT count(*), min(generation), max(generation), sum(generation) FROM " + cacheProbeTable + " NOT INDEXED"
 )
 
 func openCacheProbeDB(path, mode string) (*sql.DB, error) {
@@ -66,6 +69,14 @@ func ensureCacheProbe(ctx context.Context, path string) error {
 	return nil
 }
 
+func isSQLiteBusyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") || strings.Contains(msg, "database is locked")
+}
+
 func bumpCacheProbe(ctx context.Context, path string, stripe int) error {
 	defer harnessWriters.begin("cache_probe", path)()
 	db, err := openCacheProbeDB(path, "rw")
@@ -73,8 +84,19 @@ func bumpCacheProbe(ctx context.Context, path string, stripe int) error {
 		return err
 	}
 	defer func() { _ = db.Close() }()
-	_, err = db.ExecContext(ctx, "UPDATE "+cacheProbeTable+" SET generation = generation + 1 WHERE id % ? = ?", cacheProbeStripes, stripe%cacheProbeStripes)
-	return err
+	var lastErr error
+	for attempt := 0; attempt < cacheProbeBusyRetryMax; attempt++ {
+		_, lastErr = db.ExecContext(ctx, "UPDATE "+cacheProbeTable+" SET generation = generation + 1 WHERE id % ? = ?", cacheProbeStripes, stripe%cacheProbeStripes)
+		if lastErr == nil || !isSQLiteBusyError(lastErr) {
+			return lastErr
+		}
+		if attempt+1 < cacheProbeBusyRetryMax {
+			if err := sleepContext(ctx, cacheProbeBusyRetryBackoff); err != nil {
+				return lastErr
+			}
+		}
+	}
+	return lastErr
 }
 
 // cacheProbeWriter advances the probe table on the primary between

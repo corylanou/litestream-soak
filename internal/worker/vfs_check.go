@@ -68,8 +68,10 @@ var (
 	// the cycle's probe update; the reader session itself is still clean.
 	errVFSProbeSyncFailed = errors.New("vfs probe sync failed")
 	// vfsReaderPragmas size the reader the way issue 1608 does: a 1 MiB page
-	// cache that a scan of the probe table overflows, and no mmap.
-	vfsReaderPragmas = []string{"PRAGMA cache_size=-1024", "PRAGMA mmap_size=0"}
+	// cache that a scan of the probe table overflows, no mmap, and an explicit
+	// busy_timeout so transient SQLITE_BUSY from Litestream's VFSFile.ReadAt
+	// fallback retries cleanly instead of killing the -bail sqlite3 shell.
+	vfsReaderPragmas = []string{"PRAGMA busy_timeout=15000", "PRAGMA cache_size=-1024", "PRAGMA mmap_size=0"}
 )
 
 // vfsProbe is one read of the probe aggregate together with the replica

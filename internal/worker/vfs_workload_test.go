@@ -229,3 +229,53 @@ func TestVFSSessionWithObserveProxyDoesNotDeadlock(t *testing.T) {
 		t.Fatal("session() deadlocked calling observeProxyEndpoint() while holding c.mu")
 	}
 }
+
+func TestVFSReaderPragmasIncludeBusyTimeout(t *testing.T) {
+	found := false
+	for _, pragma := range vfsReaderPragmas {
+		if pragma == "PRAGMA busy_timeout=15000" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("vfsReaderPragmas = %v, want PRAGMA busy_timeout=15000", vfsReaderPragmas)
+	}
+}
+
+func TestCacheProbeBusyTimeoutAndLockWait(t *testing.T) {
+	if cacheProbeBusyTimeout < 30*time.Second {
+		t.Fatalf("cacheProbeBusyTimeout = %s, want >= 30s", cacheProbeBusyTimeout)
+	}
+	if !isSQLiteBusyError(context.DeadlineExceeded) == false {
+		t.Fatal("context.DeadlineExceeded must not be classified as SQLITE_BUSY")
+	}
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "test.db")
+	if err := ensureCacheProbe(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold an IMMEDIATE write lock for 200ms while bumpCacheProbe runs; it must
+	// wait out the lock cleanly via busy_timeout / retry without failing.
+	holder, err := openCacheProbeDB(path, "rw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Close() }()
+	tx, err := holder.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE "+cacheProbeTable+" SET generation = generation WHERE id = 1"); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		_ = tx.Commit()
+	}()
+	if err := bumpCacheProbe(ctx, path, 0); err != nil {
+		t.Fatalf("bumpCacheProbe() failed under transient write lock: %v", err)
+	}
+}

@@ -20,7 +20,7 @@ const (
 	vfsShrinkGrowRows    = 1024
 	vfsShrinkKeepRows    = 16
 	vfsMutatorInterval   = 15 * time.Second
-	vfsMutatorBusyMS     = 5000
+	vfsMutatorBusyMS     = 30000
 
 	// vfsSeqQuery returns count, min(seq), max(seq), and sum(seq) so the VFS
 	// reader can verify monotonic sequence/row-count visibility across cycles.

@@ -125,7 +125,7 @@ func baseMainFleet() FleetSpec {
 				L1CompactionInterval:     "30s",
 				L2CompactionInterval:     "2m",
 				L3CompactionInterval:     "10m",
-				L0Retention:              "3m",
+				L0Retention:              "6m",
 				L0RetentionCheckInterval: "30s",
 				ReplicaLevelReporting:    true,
 				VFSReaderCheck:           true,

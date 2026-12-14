@@ -741,7 +741,7 @@ func TestDefaultMainFleetIsThreeSentinels(t *testing.T) {
 	if !vfs.VFSReaderCheck || !vfs.LTXCoverageCheck || !vfs.ReplicaLevelReporting {
 		t.Fatalf("sentinel-vfs flags = vfs:%v coverage:%v levels:%v, want all true", vfs.VFSReaderCheck, vfs.LTXCoverageCheck, vfs.ReplicaLevelReporting)
 	}
-	if vfs.L1CompactionInterval != "30s" || vfs.L2CompactionInterval != "2m" || vfs.L3CompactionInterval != "10m" || vfs.L0Retention != "3m" {
+	if vfs.L1CompactionInterval != "30s" || vfs.L2CompactionInterval != "2m" || vfs.L3CompactionInterval != "10m" || vfs.L0Retention != "6m" {
 		t.Fatalf("sentinel-vfs compaction/retention = %q/%q/%q/%q", vfs.L1CompactionInterval, vfs.L2CompactionInterval, vfs.L3CompactionInterval, vfs.L0Retention)
 	}
 }
