@@ -31,7 +31,7 @@ const (
 	vfsSnapshotRepeatInterval = 15 * time.Second
 	vfsSnapshotPause          = 2 * time.Minute
 	vfsHydrationBudget        = 10 * time.Minute
-	vfsReadHydrationBudget    = time.Minute
+	vfsReadHydrationBudget    = 5 * time.Minute
 	vfsHydrationPoll          = 5 * time.Second
 	vfsCatchUpBudget          = 10 * time.Minute
 	vfsCatchUpPoll            = time.Second

@@ -686,13 +686,14 @@ func TestDefaultMainFleetIsThreeSentinels(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name    string
-		profile string
-		cpus    int
+		name     string
+		profile  string
+		cpus     int
+		memoryMB int
 	}{
-		{name: "worker-main-sentinel-single", profile: "sentinel-single", cpus: 1},
-		{name: "worker-main-sentinel-manydb", profile: "sentinel-manydb", cpus: 1},
-		{name: "worker-main-sentinel-vfs", profile: "sentinel-vfs", cpus: 2},
+		{name: "worker-main-sentinel-single", profile: "sentinel-single", cpus: 1, memoryMB: 2048},
+		{name: "worker-main-sentinel-manydb", profile: "sentinel-manydb", cpus: 2, memoryMB: 4096},
+		{name: "worker-main-sentinel-vfs", profile: "sentinel-vfs", cpus: 2, memoryMB: 4096},
 	} {
 		worker := byName[tc.name]
 		if worker.WorkerID != tc.name || worker.Source != "main" || worker.GitSHA != "main" {
@@ -704,8 +705,8 @@ func TestDefaultMainFleetIsThreeSentinels(t *testing.T) {
 		if worker.Region != "ord" {
 			t.Fatalf("%s Region = %q, want ord", tc.name, worker.Region)
 		}
-		if worker.Workload.CPUs != tc.cpus || worker.Workload.MemoryMB != 2048 {
-			t.Fatalf("%s CPUs/MemoryMB = %d/%d, want %d/2048", tc.name, worker.Workload.CPUs, worker.Workload.MemoryMB, tc.cpus)
+		if worker.Workload.CPUs != tc.cpus || worker.Workload.MemoryMB != tc.memoryMB {
+			t.Fatalf("%s CPUs/MemoryMB = %d/%d, want %d/%d", tc.name, worker.Workload.CPUs, worker.Workload.MemoryMB, tc.cpus, tc.memoryMB)
 		}
 		if worker.VolumeSizeGB != 10 || worker.Workload.VolumeSizeGB != 10 {
 			t.Fatalf("%s volume = %d/%d, want 10/10", tc.name, worker.VolumeSizeGB, worker.Workload.VolumeSizeGB)

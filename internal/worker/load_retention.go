@@ -34,7 +34,7 @@ func (s loadRetentionStats) outputTail() string {
 // overload-truncate0 profiles.
 func (c Config) boundedLoadProfile() bool {
 	switch firstNonEmpty(c.stressScenario, c.ProfileName) {
-	case "high-volume", "high-vol-ams", "burst-volume", "gharchive-replay", "gharchive-mixed", "pinned-reader", "overload-truncate0":
+	case "high-volume", "high-vol-ams", "burst-volume", "gharchive-replay", "gharchive-mixed", "pinned-reader", "overload-truncate0", "sentinel-vfs":
 		return !c.ManyDBEnabled() && !c.churnEnabled()
 	default:
 		return false

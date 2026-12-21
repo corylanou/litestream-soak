@@ -128,7 +128,7 @@ func TestLoadRetentionPartialTrimResumesNextCycle(t *testing.T) {
 }
 
 func TestLoadRetentionProfiles(t *testing.T) {
-	for _, profile := range []string{"high-volume", "high-vol-ams", "burst-volume", "gharchive-replay", "gharchive-mixed", "pinned-reader", "overload-truncate0"} {
+	for _, profile := range []string{"high-volume", "high-vol-ams", "burst-volume", "gharchive-replay", "gharchive-mixed", "pinned-reader", "overload-truncate0", "sentinel-vfs"} {
 		cfg := DefaultConfig()
 		cfg.ProfileName = profile
 		if !cfg.boundedLoadProfile() {

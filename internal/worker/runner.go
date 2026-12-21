@@ -117,7 +117,9 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 				snapshot := r.currentSnapshot()
 				metricsCondition := r.observeLitestreamMetricsCondition(snapshot.RuntimePayload)
 				if metricsCondition.ShouldReport {
-					r.triggerProfile(metricsCondition.EventType)
+					if metricsCondition.EventType != "litestream_metrics_recovered" {
+						r.triggerProfile(metricsCondition.EventType)
+					}
 					r.sendLitestreamMetricsEvent(runCtx, metricsCondition)
 				}
 				pressure := r.observeDiskPressureNoProgress(time.Now().UTC(), snapshot)

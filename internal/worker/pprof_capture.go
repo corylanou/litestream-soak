@@ -30,6 +30,9 @@ const (
 	// footer, which can exceed pprofMaxCaptureBytes on long-running workers even
 	// though binary heap/allocs profiles are captured separately.
 	pprofMemStatsMaxScanBytes = 64 << 20
+	// pprofMetricsScrapeCooldown prevents flapping /metrics scrapes from
+	// firing back-to-back pprof + s3cmd capture storms that starve the VM.
+	pprofMetricsScrapeCooldown = 5 * time.Minute
 )
 
 type pprofCapturer struct {
@@ -45,6 +48,8 @@ type pprofCapturer struct {
 	identityOnce   sync.Once
 	binaries       map[string]profileBinary
 	lastCPU        time.Time
+	triggerMu      sync.Mutex
+	lastTriggered  map[string]time.Time
 	objectStore    *objectStoreMeter
 }
 
@@ -110,6 +115,20 @@ func (c *pprofCapturer) Trigger(label string) {
 	if c == nil || !c.cfg.PprofCaptureEnabled {
 		return
 	}
+	if label == "litestream_metrics_scrape_failed" {
+		now := time.Now()
+		c.triggerMu.Lock()
+		if c.lastTriggered == nil {
+			c.lastTriggered = make(map[string]time.Time)
+		}
+		if last := c.lastTriggered[label]; !last.IsZero() && now.Sub(last) < pprofMetricsScrapeCooldown {
+			c.triggerMu.Unlock()
+			c.recordStatus(label, "rate-limited")
+			return
+		}
+		c.lastTriggered[label] = now
+		c.triggerMu.Unlock()
+	}
 	select {
 	case c.events <- label:
 	default:
@@ -155,6 +174,10 @@ func (c *pprofCapturer) captureSet(ctx context.Context, label string) {
 	} {
 		if ctx.Err() != nil {
 			return
+		}
+		if item.name == "memstats" && label == "litestream_metrics_scrape_failed" {
+			c.recordStatus(label, "memstats-skipped-scrape-failed")
+			continue
 		}
 		c.captureEndpoint(ctx, label, item.name, item.endpoint, 5*time.Second)
 	}

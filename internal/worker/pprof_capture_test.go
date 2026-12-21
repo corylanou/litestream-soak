@@ -1249,3 +1249,25 @@ func TestPprofUploadHistoryBound(t *testing.T) {
 		t.Fatalf("history did not retain latest attempts: %+v", record.UploadFailures)
 	}
 }
+
+func TestPprofTriggerRateLimitsMetricsScrapeFailed(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.DataDir = t.TempDir()
+	cfg.PprofCaptureEnabled = true
+	c := newPprofCapturer(&cfg)
+	var rateLimited int
+	c.onStatus = func(phase, reason string) {
+		if phase == "litestream_metrics_scrape_failed" && reason == "rate-limited" {
+			rateLimited++
+		}
+	}
+	c.Trigger("litestream_metrics_scrape_failed")
+	c.Trigger("litestream_metrics_scrape_failed")
+	c.Trigger("verification-failed")
+	if got := len(c.events); got != 2 {
+		t.Fatalf("queued events = %d, want 2 (1 metrics scrape + 1 verification-failed)", got)
+	}
+	if rateLimited != 1 {
+		t.Fatalf("rate-limited count = %d, want 1", rateLimited)
+	}
+}
