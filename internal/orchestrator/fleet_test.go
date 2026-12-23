@@ -692,8 +692,8 @@ func TestDefaultMainFleetIsThreeSentinels(t *testing.T) {
 		memoryMB int
 	}{
 		{name: "worker-main-sentinel-single", profile: "sentinel-single", cpus: 1, memoryMB: 2048},
-		{name: "worker-main-sentinel-manydb", profile: "sentinel-manydb", cpus: 2, memoryMB: 4096},
-		{name: "worker-main-sentinel-vfs", profile: "sentinel-vfs", cpus: 2, memoryMB: 4096},
+		{name: "worker-main-sentinel-manydb", profile: "sentinel-manydb", cpus: 2, memoryMB: 2048},
+		{name: "worker-main-sentinel-vfs", profile: "sentinel-vfs", cpus: 2, memoryMB: 2048},
 	} {
 		worker := byName[tc.name]
 		if worker.WorkerID != tc.name || worker.Source != "main" || worker.GitSHA != "main" {
