@@ -1,0 +1,12 @@
+//go:build !vfs
+
+package main
+
+import (
+	"context"
+	"fmt"
+)
+
+func runVFSWritableCacheFaults(_ context.Context, cfg config) (result, error) {
+	return baseResult(cfg, "vfs-writable-cache-faults"), fmt.Errorf("vfs-writable-cache-faults scenario must be built with -tags vfs")
+}

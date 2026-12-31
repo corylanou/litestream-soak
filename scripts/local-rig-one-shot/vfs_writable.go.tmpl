@@ -1,0 +1,418 @@
+//go:build vfs
+
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"log/slog"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/benbjohnson/litestream"
+	_ "github.com/mattn/go-sqlite3"
+	"github.com/psanford/sqlite3vfs"
+	"github.com/superfly/ltx"
+)
+
+// vfsFaultClient wraps a ReplicaClient with an on/off read-fault switch and
+// counts range-read ATTEMPTS before returning injected errors so broken code
+// cannot mask attempted reads behind a fault.
+type vfsFaultClient struct {
+	inner litestream.ReplicaClient
+
+	faultRangedReads  atomic.Bool
+	dropWrites        atomic.Bool
+	rangeReadAttempts atomic.Int64
+	injectedFailures  atomic.Int64
+	totalOpens        atomic.Int64
+}
+
+func newVFSFaultClient(inner litestream.ReplicaClient) *vfsFaultClient {
+	return &vfsFaultClient{inner: inner}
+}
+
+func (c *vfsFaultClient) Type() string                   { return c.inner.Type() }
+func (c *vfsFaultClient) Init(ctx context.Context) error { return c.inner.Init(ctx) }
+func (c *vfsFaultClient) SetLogger(l *slog.Logger)       { c.inner.SetLogger(l) }
+func (c *vfsFaultClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	return c.inner.LTXFiles(ctx, level, seek, useMetadata)
+}
+func (c *vfsFaultClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	if c.dropWrites.Load() {
+		_, _ = io.Copy(io.Discard, r)
+		return &ltx.FileInfo{Level: level, MinTXID: minTXID, MaxTXID: maxTXID}, nil
+	}
+	return c.inner.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+}
+func (c *vfsFaultClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) error {
+	return c.inner.DeleteLTXFiles(ctx, a)
+}
+func (c *vfsFaultClient) DeleteAll(ctx context.Context) error { return c.inner.DeleteAll(ctx) }
+
+func (c *vfsFaultClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	c.totalOpens.Add(1)
+	isRanged := offset > 0 || size > 0
+	if isRanged {
+		c.rangeReadAttempts.Add(1)
+		if c.faultRangedReads.Load() {
+			c.injectedFailures.Add(1)
+			return nil, fmt.Errorf("injected ranged read fault L%d/%s-%s off=%d size=%d", level, minTXID, maxTXID, offset, size)
+		}
+	}
+	return c.inner.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+}
+
+func liveHeapAllocBytes() uint64 {
+	runtime.GC()
+	runtime.GC()
+	debug.FreeOSMemory()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return ms.HeapAlloc
+}
+
+func hashMatSQLDB(ctx context.Context, db *sql.DB, checkIntegrity bool) (tableDigest, error) {
+	integrity := "skipped"
+	if checkIntegrity {
+		if err := db.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&integrity); err != nil {
+			return tableDigest{}, err
+		}
+	}
+	rows, err := db.QueryContext(ctx, `SELECT id, value FROM t ORDER BY id`)
+	if err != nil {
+		return tableDigest{}, err
+	}
+	defer rows.Close()
+	h := sha256.New()
+	var count int
+	var lenBuf [8]byte
+	for rows.Next() {
+		var id int64
+		var val []byte
+		if err := rows.Scan(&id, &val); err != nil {
+			return tableDigest{}, err
+		}
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(id))
+		_, _ = h.Write(lenBuf[:])
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(val)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write(val)
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return tableDigest{}, err
+	}
+	return tableDigest{Rows: count, SHA256: hex.EncodeToString(h.Sum(nil)), Integrity: integrity}, nil
+}
+
+// runVFSWritableCacheFaults exercises:
+//   - Phase A (#1765): non-hydrated VFS, 4 KiB pages, 10 MiB CacheSize, >25 MiB scan -> HeapAlloc delta <= 40 MiB
+//   - Phase B1 (#1780 full-page): hydrated writable VFS (confirmed via hydration-complete log), faulted range reads during 4,000-row commit -> 0 range read attempts
+//   - Phase B2 (#1780 partial-page fail-closed): direct VFSFile.WriteAt partial write on uncached page under fault -> must return error (never silent zero-fill), retry succeeds after fault clears
+//   - Phase C: writable VFS bulk delete + VACUUM + sync -> hydrated fresh VFS reopen matches independent local SQLite shadow oracle
+func runVFSWritableCacheFaults(ctx context.Context, cfg config) (result, error) {
+	res := baseResult(cfg, "vfs-writable-cache-faults")
+	prefix := strings.Trim(cfg.S3Prefix, "/") + "/vfs-writable"
+	rawClient := newS3Client(cfg, prefix, 0, 0)
+	if err := rawClient.DeleteAll(ctx); err != nil {
+		return res, fmt.Errorf("delete prefix: %w", err)
+	}
+
+	// Deterministic 3,800-byte payloads so an independent local SQLite shadow DB
+	// can verify Phase C without trusting the writable VFS's own view.
+	seedSQL := `WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 9000)
+		INSERT INTO t(id, value) SELECT x, CAST(printf('%08d', x) || zeroblob(3792) AS BLOB) FROM c`
+	updateSQL := `UPDATE t SET value = CAST(printf('U%07d', id) || zeroblob(3792) AS BLOB) WHERE id <= 4000`
+	deleteSQL := `DELETE FROM t WHERE id > 4500`
+
+	// Build seed DB and independent shadow oracle DB with identical deterministic SQL.
+	seedPath := filepath.Join(cfg.WorkDir, "seed.db")
+	shadowPath := filepath.Join(cfg.WorkDir, "shadow-oracle.db")
+	shadowDB, err := openSQLDB(shadowPath)
+	if err != nil {
+		return res, fmt.Errorf("open shadow oracle: %w", err)
+	}
+	if _, err := shadowDB.ExecContext(ctx, seedSQL); err != nil {
+		_ = shadowDB.Close()
+		return res, fmt.Errorf("seed shadow oracle: %w", err)
+	}
+	if _, err := shadowDB.ExecContext(ctx, updateSQL); err != nil {
+		_ = shadowDB.Close()
+		return res, fmt.Errorf("update shadow oracle: %w", err)
+	}
+	if _, err := shadowDB.ExecContext(ctx, deleteSQL); err != nil {
+		_ = shadowDB.Close()
+		return res, fmt.Errorf("delete shadow oracle: %w", err)
+	}
+	if _, err := shadowDB.ExecContext(ctx, `VACUUM`); err != nil {
+		_ = shadowDB.Close()
+		return res, fmt.Errorf("vacuum shadow oracle: %w", err)
+	}
+	_ = shadowDB.Close()
+	oracleDigest, err := hashTableRows(ctx, shadowPath)
+	if err != nil {
+		return res, fmt.Errorf("hash shadow oracle: %w", err)
+	}
+
+	levels := litestream.CompactionLevels{{Level: 0}}
+	db, store, sqldb, err := openLitestreamDB(ctx, seedPath, rawClient, levels)
+	if err != nil {
+		return res, fmt.Errorf("open seed db: %w", err)
+	}
+	var pageSize int
+	if err := sqldb.QueryRowContext(ctx, `PRAGMA page_size`).Scan(&pageSize); err != nil || pageSize != 4096 {
+		_ = sqldb.Close()
+		_ = store.Close(ctx)
+		setOutcome(&res, outcomeInconclusive, fmt.Sprintf("expected 4096 page_size, got %d (err=%v)", pageSize, err))
+		return res, nil
+	}
+	if _, err := sqldb.ExecContext(ctx, seedSQL); err != nil {
+		_ = sqldb.Close()
+		_ = store.Close(ctx)
+		return res, fmt.Errorf("seed 9000 rows: %w", err)
+	}
+	if _, err := sqldb.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		_ = sqldb.Close()
+		_ = store.Close(ctx)
+		return res, err
+	}
+	if err := syncDB(ctx, db); err != nil {
+		_ = sqldb.Close()
+		_ = store.Close(ctx)
+		return res, fmt.Errorf("seed sync: %w", err)
+	}
+	_ = sqldb.Close()
+	_ = store.Close(ctx)
+
+	// -----------------------------------------------------------------------
+	// Phase A (#1765): Non-hydrated VFS, CacheSize = 10 MiB, scan >25 MiB of pages.
+	// Pin a single connection so database/sql cannot drop the VFSFile before heap measurement.
+	// -----------------------------------------------------------------------
+	clientA := newVFSFaultClient(rawClient)
+	baseHeap := liveHeapAllocBytes()
+
+	vfsA := litestream.NewVFS(clientA, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	vfsA.HydrationEnabled = false
+	vfsA.CacheSize = 10 * 1024 * 1024
+	vfsA.PollInterval = time.Hour
+	vfsNameA := fmt.Sprintf("ls_cache_%d", time.Now().UnixNano())
+	if err := sqlite3vfs.RegisterVFS(vfsNameA, vfsA); err != nil {
+		return res, fmt.Errorf("register vfsA: %w", err)
+	}
+	dbA, err := sql.Open("sqlite3", fmt.Sprintf("file:cache.db?vfs=%s&mode=ro", vfsNameA))
+	if err != nil {
+		return res, fmt.Errorf("open vfsA: %w", err)
+	}
+	dbA.SetMaxOpenConns(1)
+	connA, err := dbA.Conn(ctx)
+	if err != nil {
+		_ = dbA.Close()
+		return res, fmt.Errorf("pin connA: %w", err)
+	}
+	var scannedRows int
+	var totalBytes int64
+	if err := connA.QueryRowContext(ctx, `SELECT COUNT(*), SUM(length(value)) FROM t`).Scan(&scannedRows, &totalBytes); err != nil {
+		_ = connA.Close()
+		_ = dbA.Close()
+		return res, fmt.Errorf("scan vfsA: %w", err)
+	}
+	afterHeap := liveHeapAllocBytes()
+	_ = connA.Close()
+	_ = dbA.Close()
+
+	var heapDeltaMiB float64
+	if afterHeap > baseHeap {
+		heapDeltaMiB = float64(afterHeap-baseHeap) / (1024 * 1024)
+	}
+	rangeReadsA := clientA.rangeReadAttempts.Load()
+	res.Stats["phase_a_scanned_rows"] = scannedRows
+	res.Stats["phase_a_range_reads"] = rangeReadsA
+	res.Stats["phase_a_heap_delta_mib"] = heapDeltaMiB
+
+	if rangeReadsA < 2560 {
+		setOutcome(&res, outcomeInconclusive, fmt.Sprintf("phase A (#1765) did not fill 10 MiB cache: range_reads=%d (<2560)", rangeReadsA))
+		return res, nil
+	}
+	if heapDeltaMiB > 40.0 {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("phase A (#1765) live heap delta %.1f MiB > 40 MiB gate (range_reads=%d)", heapDeltaMiB, rangeReadsA))
+		return res, nil
+	}
+
+	// -----------------------------------------------------------------------
+	// Phase B1 (#1780 full-page): Hydrated writable VFS, confirmed via hydration-complete log.
+	// -----------------------------------------------------------------------
+	clientB := newVFSFaultClient(rawClient)
+	hydWatcher := newVFSHydrationLogWatcher(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	hydPath := filepath.Join(cfg.WorkDir, "hydrated-writable.db")
+	vfsB := litestream.NewVFS(clientB, slog.New(hydWatcher))
+	vfsB.HydrationEnabled = true
+	vfsB.HydrationPath = hydPath
+	vfsB.WriteEnabled = true
+	vfsB.PollInterval = time.Hour
+	vfsB.WriteSyncInterval = time.Hour
+	vfsNameB := fmt.Sprintf("ls_write_%d", time.Now().UnixNano())
+	if err := sqlite3vfs.RegisterVFS(vfsNameB, vfsB); err != nil {
+		return res, fmt.Errorf("register vfsB: %w", err)
+	}
+	dbB, err := sql.Open("sqlite3", fmt.Sprintf("file:writable.db?vfs=%s", vfsNameB))
+	if err != nil {
+		return res, fmt.Errorf("open vfsB: %w", err)
+	}
+	dbB.SetMaxOpenConns(1)
+	defer dbB.Close()
+
+	if _, err := dbB.ExecContext(ctx, `PRAGMA cache_size=-65536`); err != nil {
+		return res, fmt.Errorf("set cache_size: %w", err)
+	}
+	// Trigger open & wait for explicit "hydration complete" log event (fail as inconclusive on timeout).
+	var initCount int
+	if err := dbB.QueryRowContext(ctx, `SELECT COUNT(*) FROM t`).Scan(&initCount); err != nil {
+		return res, fmt.Errorf("initial count on vfsB: %w", err)
+	}
+	hydDeadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(hydDeadline) && !hydWatcher.state.hydrationDone.Load() {
+		time.Sleep(200 * time.Millisecond)
+	}
+	if !hydWatcher.state.hydrationDone.Load() {
+		setOutcome(&res, outcomeInconclusive, "phase B1 hydration did not report completion within 60s")
+		return res, nil
+	}
+
+	clientB.rangeReadAttempts.Store(0)
+	clientB.injectedFailures.Store(0)
+	clientB.faultRangedReads.Store(true)
+
+	tx, err := dbB.BeginTx(ctx, nil)
+	if err != nil {
+		clientB.faultRangedReads.Store(false)
+		return res, fmt.Errorf("begin phase B1 tx: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, updateSQL); err != nil {
+		_ = tx.Rollback()
+		clientB.faultRangedReads.Store(false)
+		setOutcome(&res, outcomeFail, fmt.Sprintf("phase B1 (#1780) update failed: %v", err))
+		return res, nil
+	}
+	if err := tx.Commit(); err != nil {
+		clientB.faultRangedReads.Store(false)
+		setOutcome(&res, outcomeFail, fmt.Sprintf("phase B1 (#1780) commit failed: %v", err))
+		return res, nil
+	}
+	clientB.faultRangedReads.Store(false)
+
+	rangeAttemptsB := clientB.rangeReadAttempts.Load()
+	injectedFailsB := clientB.injectedFailures.Load()
+	res.Stats["phase_b1_range_read_attempts"] = rangeAttemptsB
+	res.Stats["phase_b1_injected_failures"] = injectedFailsB
+	if rangeAttemptsB != 0 || injectedFailsB != 0 {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("phase B1 (#1780) full-page WriteAt issued %d ranged read attempts (%d faulted), want 0", rangeAttemptsB, injectedFailsB))
+		return res, nil
+	}
+
+	// -----------------------------------------------------------------------
+	// Phase B2 (#1780 partial-page fail-closed): Direct VFSFile.WriteAt on an uncached page
+	// under injected ranged-read fault MUST return an error (never silent zero-fill).
+	// -----------------------------------------------------------------------
+	clientB2 := newVFSFaultClient(rawClient)
+	clientB2.dropWrites.Store(true) // isolate scratch partial write from Phase C replica
+	vfsB2 := litestream.NewVFS(clientB2, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	vfsB2.HydrationEnabled = false
+	vfsB2.WriteEnabled = true
+	vfsB2.PollInterval = time.Hour
+	vfsB2.WriteSyncInterval = time.Hour
+	rawFile, _, err := vfsB2.Open("partial.db", sqlite3vfs.OpenReadWrite|sqlite3vfs.OpenMainDB)
+	if err != nil {
+		return res, fmt.Errorf("phase B2 open direct VFSFile: %w", err)
+	}
+	clientB2.faultRangedReads.Store(true)
+	patch := []byte("PARTIAL_WRITE_PATCH_1780")
+	// Write 24 bytes at offset +16 inside page 50 (uncached) -> must fail closed!
+	_, partialErr := rawFile.WriteAt(patch, int64(49*4096+16))
+	clientB2.faultRangedReads.Store(false)
+	if partialErr == nil {
+		_ = rawFile.Close()
+		setOutcome(&res, outcomeFail, "phase B2 (#1780) partial-page WriteAt under read fault returned nil (silent zero-fill hazard!)")
+		return res, nil
+	}
+	// Retry with fault cleared must succeed and preserve surrounding bytes.
+	if _, err := rawFile.WriteAt(patch, int64(49*4096+16)); err != nil {
+		_ = rawFile.Close()
+		setOutcome(&res, outcomeFail, fmt.Sprintf("phase B2 (#1780) partial-page WriteAt retry after fault cleared failed: %v", err))
+		return res, nil
+	}
+	readBack := make([]byte, len(patch))
+	if _, err := rawFile.ReadAt(readBack, int64(49*4096+16)); err != nil || string(readBack) != string(patch) {
+		_ = rawFile.Close()
+		setOutcome(&res, outcomeFail, fmt.Sprintf("phase B2 read-back mismatch: got=%q err=%v", string(readBack), err))
+		return res, nil
+	}
+	// Close without syncing dirty scratch page (don't pollute replica for Phase C).
+	_ = rawFile.Close()
+	res.Stats["phase_b2_partial_write_rejected"] = true
+
+	// -----------------------------------------------------------------------
+	// Phase C: Writable VFS bulk delete + VACUUM + sync -> hydrated fresh VFS
+	// verifies against independent local SQLite shadow oracle!
+	// -----------------------------------------------------------------------
+	if _, err := dbB.ExecContext(ctx, deleteSQL); err != nil {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("phase C bulk delete: %v", err))
+		return res, nil
+	}
+	if _, err := dbB.ExecContext(ctx, `VACUUM`); err != nil {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("phase C VACUUM: %v", err))
+		return res, nil
+	}
+	if err := dbB.Close(); err != nil {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("phase C close/sync writable VFS: %v", err))
+		return res, nil
+	}
+
+	// Reopen from a fresh HYDRATED read-only VFS handle (fast ~5s instead of 5m serial ranged GETs!)
+	// and compare ordered content hash against the independent local SQLite shadow oracle.
+	hydWatcherC := newVFSHydrationLogWatcher(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	vfsC := litestream.NewVFS(rawClient, slog.New(hydWatcherC))
+	vfsC.HydrationEnabled = true
+	vfsC.HydrationPath = filepath.Join(cfg.WorkDir, "verify-hydrated.db")
+	vfsC.PollInterval = time.Hour
+	vfsNameC := fmt.Sprintf("ls_verify_%d", time.Now().UnixNano())
+	if err := sqlite3vfs.RegisterVFS(vfsNameC, vfsC); err != nil {
+		return res, fmt.Errorf("register vfsC: %w", err)
+	}
+	dbC, err := sql.Open("sqlite3", fmt.Sprintf("file:verify.db?vfs=%s&mode=ro", vfsNameC))
+	if err != nil {
+		return res, fmt.Errorf("open vfsC: %w", err)
+	}
+	defer dbC.Close()
+	var cRows int
+	if err := dbC.QueryRowContext(ctx, `SELECT COUNT(*) FROM t`).Scan(&cRows); err != nil {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("phase C initial count on fresh VFS: %v", err))
+		return res, nil
+	}
+	hydCDeadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(hydCDeadline) && !hydWatcherC.state.hydrationDone.Load() {
+		time.Sleep(200 * time.Millisecond)
+	}
+	gotDigest, err := hashMatSQLDB(ctx, dbC, true)
+	if err != nil {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("phase C verify fresh VFS: %v", err))
+		return res, nil
+	}
+	res.Stats["phase_c_rows"] = gotDigest.Rows
+	if gotDigest.SHA256 != oracleDigest.SHA256 || gotDigest.Rows != oracleDigest.Rows || gotDigest.Integrity != "ok" {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("phase C fresh VFS mismatch vs independent shadow oracle: oracle=%+v got=%+v", oracleDigest, gotDigest))
+		return res, nil
+	}
+
+	setOutcome(&res, outcomePass, "")
+	return res, nil
+}

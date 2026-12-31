@@ -13,7 +13,7 @@ if [ -z "$scenario" ]; then
 fi
 
 case "$scenario" in
-  offline-backlog|compaction-source-stream-drop|uploadpart-retry-quota|provider-http-408|provider-request-canceled|constrained-disk|l0-gap-heal|compaction-after-snapshot|page-index-spill|snapshot-compaction-overlap|restore-retention-race|vfs-hydration) ;;
+  offline-backlog|compaction-source-stream-drop|uploadpart-retry-quota|provider-http-408|provider-request-canceled|constrained-disk|l0-gap-heal|compaction-after-snapshot|page-index-spill|snapshot-compaction-overlap|restore-retention-race|vfs-hydration|behind-replica-compacted-head|reset-resume|reset-snapshot-stress|live-db-replace|idle-heartbeat-outage|vfs-writable-cache-faults) ;;
   *)
     printf 'unknown scenario: %s\n' "$scenario" >&2
     exit 2
@@ -72,6 +72,10 @@ cp "$root/scripts/local-rig-one-shot/recovery.go.tmpl" "$mod_dir/recovery.go"
 cp "$root/scripts/local-rig-one-shot/recovery_test.go.tmpl" "$mod_dir/recovery_test.go"
 cp "$root/scripts/local-rig-one-shot/vfs_hydration.go.tmpl" "$mod_dir/vfs_hydration.go"
 cp "$root/scripts/local-rig-one-shot/vfs_hydration_stub.go.tmpl" "$mod_dir/vfs_hydration_stub.go"
+cp "$root/scripts/local-rig-one-shot/vfs_writable.go.tmpl" "$mod_dir/vfs_writable.go"
+cp "$root/scripts/local-rig-one-shot/vfs_writable_stub.go.tmpl" "$mod_dir/vfs_writable_stub.go"
+cp "$root/scripts/local-rig-one-shot/failover_scenarios.go.tmpl" "$mod_dir/failover_scenarios.go"
+cp "$root/scripts/local-rig-one-shot/failover_scenarios_test.go.tmpl" "$mod_dir/failover_scenarios_test.go"
 cat >"$mod_dir/go.mod" <<EOF
 module github.com/corylanou/litestream-soak/local-rig-one-shot
 
@@ -85,7 +89,7 @@ replace github.com/corylanou/litestream-soak => $root
 EOF
 
 go_tags_args=()
-if [ "$scenario" = "vfs-hydration" ]; then
+if [ "$scenario" = "vfs-hydration" ] || [ "$scenario" = "vfs-writable-cache-faults" ]; then
   export CGO_ENABLED=1
   go_tags_args=(-tags vfs)
 fi
@@ -119,6 +123,7 @@ run_host() {
       --scenario "$scenario" \
       --litestream-ref "$ref" \
       --litestream-sha "$sha" \
+      --litestream-bin "$bin_dir/litestream" \
       --run "$run_id" \
       --work-dir "$cache_dir/work/$scenario/$sha/$stamp/$run_id" \
       --s3-endpoint "$endpoint" \
@@ -146,6 +151,7 @@ run_constrained() {
       --scenario "$scenario" \
       --litestream-ref "$ref" \
       --litestream-sha "$sha" \
+      --litestream-bin "$bin_dir/litestream" \
       --run "$run_id" \
       --work-dir /data/work \
       --file-replica /replica

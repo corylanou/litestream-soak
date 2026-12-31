@@ -1,0 +1,96 @@
+package main
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestSwitchableFaultProxyModes(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+
+	proxy, err := startSwitchableFaultProxy(upstream.URL)
+	if err != nil {
+		t.Fatalf("start proxy: %v", err)
+	}
+	defer proxy.Close()
+
+	client := &http.Client{Timeout: 500 * time.Millisecond}
+
+	// Pass-through
+	resp, err := client.Get(proxy.endpoint + "/test")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("pass-through = (%v, %v), want 200", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	// 503
+	proxy.SetMode("503", "")
+	resp, err = client.Get(proxy.endpoint + "/test")
+	if err != nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("503 mode = (%v, %v), want 503", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	// 403
+	proxy.SetMode("403", "")
+	resp, err = client.Get(proxy.endpoint + "/test")
+	if err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("403 mode = (%v, %v), want 403", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	// Reset
+	proxy.SetMode("reset", "")
+	if resp, err := client.Get(proxy.endpoint + "/test"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("reset mode succeeded with %d, want error", resp.StatusCode)
+	}
+
+	// Hang (client timeout)
+	proxy.SetMode("hang", "")
+	if resp, err := client.Get(proxy.endpoint + "/test"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("hang mode succeeded with %d, want timeout", resp.StatusCode)
+	}
+
+	// Back to pass-through
+	proxy.SetMode("", "")
+	resp, err = client.Get(proxy.endpoint + "/test")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("recovered = (%v, %v), want 200", resp, err)
+	}
+	_ = resp.Body.Close()
+}
+
+func TestHashTableRowsDeterministic(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	db, err := openSQLDB(dbPath)
+	if err != nil {
+		t.Fatalf("openSQLDB: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO t (id, value) VALUES (1, X'0102'), (2, X'0304')`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	_ = db.Close()
+
+	d1, err := hashTableRows(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("hash 1: %v", err)
+	}
+	d2, err := hashTableRows(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("hash 2: %v", err)
+	}
+	if d1.Rows != 2 || d1.Integrity != "ok" || d1.SHA256 == "" || d1.SHA256 != d2.SHA256 {
+		t.Fatalf("unexpected digest: d1=%+v d2=%+v", d1, d2)
+	}
+}

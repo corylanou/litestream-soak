@@ -51,6 +51,7 @@ type config struct {
 	Scenario      string
 	LitestreamRef string
 	LitestreamSHA string
+	LitestreamBin string
 	Run           int
 	WorkDir       string
 	S3Endpoint    string
@@ -85,6 +86,7 @@ func main() {
 	flag.StringVar(&cfg.Scenario, "scenario", "", "")
 	flag.StringVar(&cfg.LitestreamRef, "litestream-ref", "", "")
 	flag.StringVar(&cfg.LitestreamSHA, "litestream-sha", "", "")
+	flag.StringVar(&cfg.LitestreamBin, "litestream-bin", "", "")
 	flag.IntVar(&cfg.Run, "run", 1, "")
 	flag.StringVar(&cfg.WorkDir, "work-dir", "", "")
 	flag.StringVar(&cfg.S3Endpoint, "s3-endpoint", "", "")
@@ -130,6 +132,18 @@ func main() {
 		res, err = runConstrainedDisk(ctx, cfg)
 	case "vfs-hydration":
 		res, err = runVFSHydration(ctx, cfg)
+	case "behind-replica-compacted-head":
+		res, err = runBehindReplicaCompactedHead(ctx, cfg)
+	case "reset-resume":
+		res, err = runResetResume(ctx, cfg)
+	case "reset-snapshot-stress":
+		res, err = runResetSnapshotStress(ctx, cfg)
+	case "live-db-replace":
+		res, err = runLiveDBReplace(ctx, cfg)
+	case "idle-heartbeat-outage":
+		res, err = runIdleHeartbeatOutage(ctx, cfg)
+	case "vfs-writable-cache-faults":
+		res, err = runVFSWritableCacheFaults(ctx, cfg)
 	default:
 		err = fmt.Errorf("unknown scenario %q", cfg.Scenario)
 	}
@@ -158,6 +172,18 @@ func scenarioTimeout(scenario string) time.Duration {
 		return time.Duration(intEnv("SOAK_DURATION", 180))*time.Second + 15*time.Minute
 	case "vfs-hydration":
 		return 15 * time.Minute
+	case "vfs-writable-cache-faults":
+		return 15 * time.Minute
+	case "behind-replica-compacted-head":
+		return 5 * time.Minute
+	case "reset-resume":
+		return 5 * time.Minute
+	case "reset-snapshot-stress":
+		return 8 * time.Minute
+	case "live-db-replace":
+		return 5 * time.Minute
+	case "idle-heartbeat-outage":
+		return 5 * time.Minute
 	default:
 		return 3 * time.Minute
 	}

@@ -1,0 +1,1603 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/benbjohnson/litestream"
+	lss3 "github.com/benbjohnson/litestream/s3"
+	"github.com/superfly/ltx"
+)
+
+const (
+	outcomePass         = "pass"
+	outcomeFail         = "fail"
+	outcomeInconclusive = "inconclusive"
+)
+
+func setOutcome(res *result, outcome string, errMsg string) {
+	res.Outcome = outcome
+	res.Pass = outcome == outcomePass
+	if errMsg != "" {
+		res.Error = errMsg
+	}
+}
+
+// switchableFaultProxy is a runtime-controllable HTTP reverse proxy in front of
+// MinIO/S3. Modes: "" (pass-through), "503", "403", "reset", "hang".
+// methodFilter may be "" (all), "PUT", or "READ" (GET/HEAD).
+type switchableFaultProxy struct {
+	server   *http.Server
+	listener net.Listener
+	endpoint string
+	proxy    *httputil.ReverseProxy
+
+	mu            sync.RWMutex
+	mode          string
+	methodFilter  string
+	faultedCount  atomic.Int64
+	requestsTotal atomic.Int64
+}
+
+func startSwitchableFaultProxy(targetEndpoint string) (*switchableFaultProxy, error) {
+	u, err := url.Parse(targetEndpoint)
+	if err != nil {
+		return nil, fmt.Errorf("parse target endpoint: %w", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("listen switchable proxy: %w", err)
+	}
+	p := &switchableFaultProxy{
+		listener: ln,
+		endpoint: "http://" + ln.Addr().String(),
+		proxy:    httputil.NewSingleHostReverseProxy(u),
+	}
+	p.server = &http.Server{Handler: http.HandlerFunc(p.handle)}
+	go func() { _ = p.server.Serve(ln) }()
+	return p, nil
+}
+
+func (p *switchableFaultProxy) Close() {
+	if p == nil || p.server == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = p.server.Shutdown(ctx)
+}
+
+func (p *switchableFaultProxy) SetMode(mode, methodFilter string) {
+	p.mu.Lock()
+	p.mode = mode
+	p.methodFilter = strings.ToUpper(strings.TrimSpace(methodFilter))
+	p.mu.Unlock()
+}
+
+func (p *switchableFaultProxy) ResetFaultCount() {
+	p.faultedCount.Store(0)
+}
+
+func (p *switchableFaultProxy) matchesMethod(filter, method string) bool {
+	if filter == "" {
+		return true
+	}
+	if filter == "READ" {
+		return strings.EqualFold(method, http.MethodGet) || strings.EqualFold(method, http.MethodHead)
+	}
+	return strings.EqualFold(method, filter)
+}
+
+func (p *switchableFaultProxy) handle(w http.ResponseWriter, r *http.Request) {
+	p.requestsTotal.Add(1)
+	p.mu.RLock()
+	mode := p.mode
+	filter := p.methodFilter
+	p.mu.RUnlock()
+
+	if mode != "" && p.matchesMethod(filter, r.Method) {
+		p.faultedCount.Add(1)
+		switch mode {
+		case "503":
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `<Error><Code>ServiceUnavailable</Code><Message>injected 503</Message></Error>`)
+			return
+		case "403":
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `<Error><Code>AccessDenied</Code><Message>injected 403</Message></Error>`)
+			return
+		case "reset":
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		case "hang":
+			<-r.Context().Done()
+			return
+		}
+	}
+	p.proxy.ServeHTTP(w, r)
+}
+
+type tableDigest struct {
+	Rows      int    `json:"rows"`
+	SHA256    string `json:"sha256"`
+	Integrity string `json:"integrity"`
+}
+
+// hashTableT computes a deterministic SHA-256 over ordered (id, value) rows in table t.
+func hashTableRows(ctx context.Context, dbPath string) (tableDigest, error) {
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return tableDigest{}, fmt.Errorf("open %s: %w", dbPath, err)
+	}
+	defer db.Close()
+
+	var integrity string
+	if err := db.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&integrity); err != nil {
+		return tableDigest{}, fmt.Errorf("integrity_check %s: %w", dbPath, err)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT id, value FROM t ORDER BY id`)
+	if err != nil {
+		return tableDigest{}, fmt.Errorf("select %s: %w", dbPath, err)
+	}
+	defer rows.Close()
+
+	h := sha256.New()
+	var count int
+	var lenBuf [8]byte
+	for rows.Next() {
+		var id int64
+		var val []byte
+		if err := rows.Scan(&id, &val); err != nil {
+			return tableDigest{}, fmt.Errorf("scan %s: %w", dbPath, err)
+		}
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(id))
+		_, _ = h.Write(lenBuf[:])
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(val)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write(val)
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return tableDigest{}, err
+	}
+	return tableDigest{
+		Rows:      count,
+		SHA256:    hex.EncodeToString(h.Sum(nil)),
+		Integrity: integrity,
+	}, nil
+}
+
+func restoreReplicaToPath(ctx context.Context, client litestream.ReplicaClient, dstPath string) error {
+	_ = os.Remove(dstPath)
+	_ = os.Remove(dstPath + "-wal")
+	_ = os.Remove(dstPath + "-shm")
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		return err
+	}
+	r := litestream.NewReplicaWithClient(nil, client)
+	opt := litestream.NewRestoreOptions()
+	opt.OutputPath = dstPath
+	return r.Restore(ctx, opt)
+}
+
+func maxRemoteTXID(ctx context.Context, client litestream.ReplicaClient) (ltx.TXID, error) {
+	var maxTX ltx.TXID
+	for lvl := 0; lvl <= litestream.SnapshotLevel; lvl++ {
+		infos, err := listLTXFiles(ctx, client, lvl)
+		if err != nil {
+			return 0, err
+		}
+		for _, info := range infos {
+			if info.MaxTXID > maxTX {
+				maxTX = info.MaxTXID
+			}
+		}
+	}
+	return maxTX, nil
+}
+
+func newS3ClientAt(cfg config, endpoint, prefix string) *lss3.ReplicaClient {
+	c := newS3Client(cfg, prefix, 0, 0)
+	c.Endpoint = endpoint
+	return c
+}
+
+func metaDirForDB(dbPath string) string {
+	return filepath.Join(filepath.Dir(dbPath), "."+filepath.Base(dbPath)+"-litestream")
+}
+
+// sharedLogWatcher shares counters/events across derived slog.Handler instances
+// created via WithAttrs/WithGroup (e.g. Replica.Logger()).
+type sharedLogWatcher struct {
+	inner     slog.Handler
+	busyCount *atomic.Int64
+	resetSeen *atomic.Bool
+	mu        *sync.Mutex
+	lines     *[]string
+}
+
+func newSharedLogWatcher() *sharedLogWatcher {
+	var lines []string
+	return &sharedLogWatcher{
+		inner:     slog.NewTextHandler(io.Discard, nil),
+		busyCount: &atomic.Int64{},
+		resetSeen: &atomic.Bool{},
+		mu:        &sync.Mutex{},
+		lines:     &lines,
+	}
+}
+
+func (h *sharedLogWatcher) Enabled(ctx context.Context, level slog.Level) bool {
+	return true
+}
+
+func (h *sharedLogWatcher) Handle(ctx context.Context, r slog.Record) error {
+	var sb strings.Builder
+	sb.WriteString(r.Message)
+	r.Attrs(func(a slog.Attr) bool {
+		sb.WriteByte(' ')
+		sb.WriteString(a.Key)
+		sb.WriteByte('=')
+		sb.WriteString(a.Value.String())
+		return true
+	})
+	line := sb.String()
+	if strings.Contains(line, "acquire snapshot barrier") {
+		h.busyCount.Add(1)
+	}
+	if strings.Contains(line, "auto-recovery enabled, resetting local state") || strings.Contains(line, "resetting local state") {
+		h.resetSeen.Store(true)
+	}
+	h.mu.Lock()
+	if len(*h.lines) < 200 {
+		*h.lines = append(*h.lines, line)
+	}
+	h.mu.Unlock()
+	return h.inner.Handle(ctx, r)
+}
+
+func (h *sharedLogWatcher) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &sharedLogWatcher{
+		inner:     h.inner.WithAttrs(attrs),
+		busyCount: h.busyCount,
+		resetSeen: h.resetSeen,
+		mu:        h.mu,
+		lines:     h.lines,
+	}
+}
+
+func (h *sharedLogWatcher) WithGroup(name string) slog.Handler {
+	return &sharedLogWatcher{
+		inner:     h.inner.WithGroup(name),
+		busyCount: h.busyCount,
+		resetSeen: h.resetSeen,
+		mu:        h.mu,
+		lines:     h.lines,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 4: behind-replica-compacted-head (PR #1747)
+// ---------------------------------------------------------------------------
+
+func runBehindReplicaCompactedHead(ctx context.Context, cfg config) (result, error) {
+	res := baseResult(cfg, "behind-replica-compacted-head")
+	if cfg.LitestreamBin == "" {
+		setOutcome(&res, outcomeInconclusive, "--litestream-bin is required for restore -f check")
+		return res, nil
+	}
+
+	layouts := []struct {
+		name           string
+		includeLowerL0 bool
+	}{
+		{name: "l1_only_no_l0", includeLowerL0: false},
+		{name: "lower_l0_with_higher_l1", includeLowerL0: true},
+	}
+
+	layoutStats := make(map[string]any, len(layouts))
+	for _, tc := range layouts {
+		subDir := filepath.Join(cfg.WorkDir, tc.name)
+		prefix := strings.Trim(cfg.S3Prefix, "/") + "/" + tc.name
+		client := newS3Client(cfg, prefix, 0, 0)
+		if err := client.DeleteAll(ctx); err != nil {
+			return res, fmt.Errorf("%s: delete prefix: %w", tc.name, err)
+		}
+
+		// Step 1: Build source DB, sync transactions, snapshot at early TXID,
+		// compact L0 -> L1 up to head T, and prune L0 (keeping earliest L0 for Layout B).
+		dbPath := filepath.Join(subDir, "source.db")
+		levels := litestream.CompactionLevels{
+			{Level: 0},
+			{Level: 1, Interval: time.Hour},
+		}
+		db, store, sqldb, err := openLitestreamDB(ctx, dbPath, client, levels)
+		if err != nil {
+			return res, fmt.Errorf("%s: open initial db: %w", tc.name, err)
+		}
+		if err := insertRows(ctx, sqldb, 0, 5, 512); err != nil {
+			_ = sqldb.Close()
+			_ = store.Close(ctx)
+			return res, fmt.Errorf("%s: seed rows: %w", tc.name, err)
+		}
+		if err := syncDB(ctx, db); err != nil {
+			_ = sqldb.Close()
+			_ = store.Close(ctx)
+			return res, fmt.Errorf("%s: initial sync: %w", tc.name, err)
+		}
+		if _, err := db.Snapshot(ctx); err != nil {
+			_ = sqldb.Close()
+			_ = store.Close(ctx)
+			return res, fmt.Errorf("%s: initial snapshot: %w", tc.name, err)
+		}
+		for i := 0; i < 4; i++ {
+			if err := insertRows(ctx, sqldb, 5+i, 1, 512); err != nil {
+				_ = sqldb.Close()
+				_ = store.Close(ctx)
+				return res, fmt.Errorf("%s: write %d: %w", tc.name, i, err)
+			}
+			if err := syncDB(ctx, db); err != nil {
+				_ = sqldb.Close()
+				_ = store.Close(ctx)
+				return res, fmt.Errorf("%s: sync %d: %w", tc.name, i, err)
+			}
+		}
+		if _, err := store.CompactDB(ctx, db, levels[1]); err != nil {
+			_ = sqldb.Close()
+			_ = store.Close(ctx)
+			return res, fmt.Errorf("%s: compact L1: %w", tc.name, err)
+		}
+		preRebaselineDigest, err := hashTableRows(ctx, dbPath)
+		if err != nil {
+			_ = sqldb.Close()
+			_ = store.Close(ctx)
+			return res, err
+		}
+		_ = sqldb.Close()
+		_ = store.Close(ctx)
+
+		// Prune L0 files so head T exists ONLY in L1 (and for Layout B keep only earliest L0).
+		l0Files, err := listLTXFiles(ctx, client, 0)
+		if err != nil {
+			return res, fmt.Errorf("%s: list L0: %w", tc.name, err)
+		}
+		l1Files, err := listLTXFiles(ctx, client, 1)
+		if err != nil {
+			return res, fmt.Errorf("%s: list L1: %w", tc.name, err)
+		}
+		l9Files, err := listLTXFiles(ctx, client, litestream.SnapshotLevel)
+		if err != nil {
+			return res, fmt.Errorf("%s: list L9: %w", tc.name, err)
+		}
+		if len(l1Files) == 0 || len(l9Files) == 0 || len(l0Files) < 2 {
+			setOutcome(&res, outcomeInconclusive, fmt.Sprintf("%s: layout failed to engage (L0=%d L1=%d L9=%d)", tc.name, len(l0Files), len(l1Files), len(l9Files)))
+			return res, nil
+		}
+		startIdx := 0
+		if tc.includeLowerL0 {
+			startIdx = 1
+		}
+		if err := client.DeleteLTXFiles(ctx, l0Files[startIdx:]); err != nil {
+			return res, fmt.Errorf("%s: prune L0: %w", tc.name, err)
+		}
+
+		preL0, _ := listLTXFiles(ctx, client, 0)
+		preL1, _ := listLTXFiles(ctx, client, 1)
+		preL9, _ := listLTXFiles(ctx, client, litestream.SnapshotLevel)
+		headT := preL1[len(preL1)-1].MaxTXID
+		l9Head := preL9[len(preL9)-1].MaxTXID
+		if headT <= l9Head {
+			setOutcome(&res, outcomeInconclusive, fmt.Sprintf("%s: L1 head %s not > L9 head %s", tc.name, headT, l9Head))
+			return res, nil
+		}
+		if !tc.includeLowerL0 && len(preL0) != 0 {
+			setOutcome(&res, outcomeInconclusive, fmt.Sprintf("%s: expected 0 L0 files, got %d", tc.name, len(preL0)))
+			return res, nil
+		}
+		if tc.includeLowerL0 && (len(preL0) == 0 || preL0[len(preL0)-1].MaxTXID >= headT) {
+			setOutcome(&res, outcomeInconclusive, fmt.Sprintf("%s: expected lower L0 < %s", tc.name, headT))
+			return res, nil
+		}
+
+		// Step 2: Start `restore -f` follower BEFORE rebaseline and wait for it to reach T
+		// so that it genuinely exercises `fillFollowGap` across the L9 rebaseline snapshot!
+		followPath := filepath.Join(subDir, "follow.db")
+		replicaURL := fmt.Sprintf("s3://%s/%s?endpoint=%s&force-path-style=true&region=us-east-1", cfg.S3Bucket, prefix, url.QueryEscape(cfg.S3Endpoint))
+		followCtx, followCancel := context.WithTimeout(ctx, 40*time.Second)
+		followCmd := exec.CommandContext(followCtx, cfg.LitestreamBin, "restore", "-f", "-o", followPath, replicaURL)
+		followCmd.Env = append(os.Environ(),
+			"AWS_ACCESS_KEY_ID="+firstNonEmpty(os.Getenv("AWS_ACCESS_KEY_ID"), "minioadmin"),
+			"AWS_SECRET_ACCESS_KEY="+firstNonEmpty(os.Getenv("AWS_SECRET_ACCESS_KEY"), "minioadmin"),
+		)
+		var followOut syncBuffer
+		followCmd.Stdout = &followOut
+		followCmd.Stderr = &followOut
+		if err := followCmd.Start(); err != nil {
+			followCancel()
+			return res, fmt.Errorf("%s: start restore -f: %w", tc.name, err)
+		}
+		followerAtT := false
+		tDeadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(tDeadline) {
+			if _, err := os.Stat(followPath); err == nil {
+				if fd, err := hashTableRows(ctx, followPath); err == nil && fd.SHA256 == preRebaselineDigest.SHA256 && fd.Rows == preRebaselineDigest.Rows {
+					followerAtT = true
+					break
+				}
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+		if !followerAtT {
+			followCancel()
+			_ = followCmd.Wait()
+			setOutcome(&res, outcomeInconclusive, fmt.Sprintf("%s: follower did not reach initial T (%s); log: %s", tc.name, headT, tailString(followOut.String(), 600)))
+			return res, nil
+		}
+
+		// Step 3: Wipe local metadata directory (leading dot!) and assert gone.
+		metaDir := metaDirForDB(dbPath)
+		if err := os.RemoveAll(metaDir); err != nil {
+			followCancel()
+			_ = followCmd.Wait()
+			return res, fmt.Errorf("%s: remove meta dir: %w", tc.name, err)
+		}
+		if _, err := os.Stat(metaDir); !os.IsNotExist(err) {
+			followCancel()
+			_ = followCmd.Wait()
+			setOutcome(&res, outcomeInconclusive, fmt.Sprintf("%s: meta dir %s still exists", tc.name, metaDir))
+			return res, nil
+		}
+
+		// Step 4: Cold-start DB, verify local TXID == 0, write 1 new row, sync.
+		db2, store2, sqldb2, err := openLitestreamDB(ctx, dbPath, client, levels)
+		if err != nil {
+			followCancel()
+			_ = followCmd.Wait()
+			return res, fmt.Errorf("%s: reopen db: %w", tc.name, err)
+		}
+		if pos, _ := db2.Pos(); pos.TXID != 0 {
+			_ = sqldb2.Close()
+			_ = store2.Close(ctx)
+			followCancel()
+			_ = followCmd.Wait()
+			setOutcome(&res, outcomeInconclusive, fmt.Sprintf("%s: expected cold-start local TXID 0, got %s", tc.name, pos.TXID))
+			return res, nil
+		}
+		if err := insertRows(ctx, sqldb2, 9, 1, 512); err != nil {
+			_ = sqldb2.Close()
+			_ = store2.Close(ctx)
+			followCancel()
+			_ = followCmd.Wait()
+			return res, fmt.Errorf("%s: post-cold-start write: %w", tc.name, err)
+		}
+		if err := syncDB(ctx, db2); err != nil {
+			_ = sqldb2.Close()
+			_ = store2.Close(ctx)
+			followCancel()
+			_ = followCmd.Wait()
+			setOutcome(&res, outcomeFail, fmt.Sprintf("%s: post-cold-start sync failed: %v", tc.name, err))
+			return res, nil
+		}
+		srcDigest, err := hashTableRows(ctx, dbPath)
+		if err != nil {
+			_ = sqldb2.Close()
+			_ = store2.Close(ctx)
+			followCancel()
+			_ = followCmd.Wait()
+			return res, err
+		}
+		_ = sqldb2.Close()
+		_ = store2.Close(ctx)
+
+		// Step 5: Verify exactly one new L9[1, T+1] and no new L0.
+		postL0, _ := listLTXFiles(ctx, client, 0)
+		postL9, _ := listLTXFiles(ctx, client, litestream.SnapshotLevel)
+		wantTXID := headT + 1
+		newL9Count := len(postL9) - len(preL9)
+		newL0Count := len(postL0) - len(preL0)
+		foundWantL9 := false
+		for _, info := range postL9 {
+			if info.MinTXID == 1 && info.MaxTXID == wantTXID {
+				foundWantL9 = true
+			}
+		}
+
+		// Step 6: Full restore and ordered row content hash check.
+		restoredPath := filepath.Join(subDir, "restored.db")
+		if err := restoreReplicaToPath(ctx, client, restoredPath); err != nil {
+			followCancel()
+			_ = followCmd.Wait()
+			setOutcome(&res, outcomeFail, fmt.Sprintf("%s: restore failed: %v", tc.name, err))
+			return res, nil
+		}
+		restDigest, err := hashTableRows(ctx, restoredPath)
+		if err != nil {
+			followCancel()
+			_ = followCmd.Wait()
+			setOutcome(&res, outcomeFail, fmt.Sprintf("%s: hash restored db: %v", tc.name, err))
+			return res, nil
+		}
+		if restDigest.SHA256 != srcDigest.SHA256 || restDigest.Rows != srcDigest.Rows || restDigest.Integrity != "ok" {
+			followCancel()
+			_ = followCmd.Wait()
+			setOutcome(&res, outcomeFail, fmt.Sprintf("%s: content mismatch: source=%+v restored=%+v (newL9=%d newL0=%d foundL9=%v)", tc.name, srcDigest, restDigest, newL9Count, newL0Count, foundWantL9))
+			return res, nil
+		}
+		if !foundWantL9 || newL9Count != 1 || newL0Count != 0 {
+			followCancel()
+			_ = followCmd.Wait()
+			setOutcome(&res, outcomeFail, fmt.Sprintf("%s: expected 1 new L9[1,%s] and 0 new L0; got newL9=%d newL0=%d found=%v", tc.name, wantTXID, newL9Count, newL0Count, foundWantL9))
+			return res, nil
+		}
+
+		// Step 7: Verify already-running follower advances from T -> T+1 with NO further writes.
+		followMatched := false
+		fDeadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(fDeadline) {
+			if fd, err := hashTableRows(ctx, followPath); err == nil && fd.SHA256 == srcDigest.SHA256 && fd.Rows == srcDigest.Rows {
+				followMatched = true
+				break
+			}
+			time.Sleep(400 * time.Millisecond)
+		}
+		followCancel()
+		_ = followCmd.Wait()
+		if !followMatched {
+			setOutcome(&res, outcomeFail, fmt.Sprintf("%s: live follower stuck at T (%s), did not reach T+1 (%s); log: %s", tc.name, headT, wantTXID, tailString(followOut.String(), 600)))
+			return res, nil
+		}
+
+		// Step 8: Second restart must NOT upload another baseline snapshot.
+		db3, store3, sqldb3, err := openLitestreamDB(ctx, dbPath, client, levels)
+		if err != nil {
+			return res, fmt.Errorf("%s: second restart: %w", tc.name, err)
+		}
+		if err := syncDB(ctx, db3); err != nil {
+			_ = sqldb3.Close()
+			_ = store3.Close(ctx)
+			setOutcome(&res, outcomeFail, fmt.Sprintf("%s: second restart sync: %v", tc.name, err))
+			return res, nil
+		}
+		_ = sqldb3.Close()
+		_ = store3.Close(ctx)
+		postRestartL9, _ := listLTXFiles(ctx, client, litestream.SnapshotLevel)
+		if len(postRestartL9) != len(postL9) {
+			setOutcome(&res, outcomeFail, fmt.Sprintf("%s: second restart uploaded duplicate L9 (%d -> %d)", tc.name, len(postL9), len(postRestartL9)))
+			return res, nil
+		}
+
+		layoutStats[tc.name] = map[string]any{
+			"head_t":         uint64(headT),
+			"rebaseline_l9":  uint64(wantTXID),
+			"rows":           restDigest.Rows,
+			"follow_matched": followMatched,
+		}
+	}
+
+	res.Stats["layouts"] = layoutStats
+	setOutcome(&res, outcomePass, "")
+	return res, nil
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 1A: reset-resume (PR #1759 — Deterministic, Real AutoRecover Monitor)
+// ---------------------------------------------------------------------------
+
+func runResetResume(ctx context.Context, cfg config) (result, error) {
+	res := baseResult(cfg, "reset-resume")
+	proxy, err := startSwitchableFaultProxy(cfg.S3Endpoint)
+	if err != nil {
+		return res, err
+	}
+	defer proxy.Close()
+
+	prefix := strings.Trim(cfg.S3Prefix, "/") + "/reset-resume"
+	rawClient := newS3Client(cfg, prefix, 0, 0)
+	if err := rawClient.DeleteAll(ctx); err != nil {
+		return res, fmt.Errorf("delete prefix: %w", err)
+	}
+	proxyClient := newS3ClientAt(cfg, proxy.endpoint, prefix)
+
+	// Enable Replica.monitor so AutoRecoverEnabled ACTUALLY runs (no snapshots/compaction/retention).
+	dbPath := filepath.Join(cfg.WorkDir, "reset-resume.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		return res, err
+	}
+	watcher := newSharedLogWatcher()
+	oldDefault := slog.Default()
+	slog.SetDefault(slog.New(watcher))
+	defer slog.SetDefault(oldDefault)
+	db := litestream.NewDB(dbPath)
+	db.Logger = slog.New(watcher)
+	db.MonitorInterval = 0 // drive local db.Sync explicitly so we control local L0 creation
+	db.Replica = litestream.NewReplica(db)
+	db.Replica.Client = proxyClient
+	db.Replica.MonitorEnabled = true
+	db.Replica.SyncInterval = 200 * time.Millisecond
+	db.Replica.AutoRecoverEnabled = true
+
+	store := litestream.NewStore([]*litestream.DB{db}, litestream.CompactionLevels{{Level: 0}})
+	store.Logger = slog.New(watcher)
+	store.CompactionMonitorEnabled = false
+	store.SetRetentionEnabled(false)
+	store.L0Retention = 0
+	if err := store.Open(ctx); err != nil {
+		return res, fmt.Errorf("open store: %w", err)
+	}
+	defer func() { _ = store.Close(context.Background()) }()
+
+	sqldb, err := openSQLDB(dbPath)
+	if err != nil {
+		return res, err
+	}
+	defer sqldb.Close()
+
+	// Step 1: Initial writes & sync -> record remote head H.
+	if err := insertRows(ctx, sqldb, 0, 20, 512); err != nil {
+		return res, fmt.Errorf("initial insert: %w", err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		return res, fmt.Errorf("initial local sync: %w", err)
+	}
+	var headH ltx.TXID
+	hDeadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(hDeadline) {
+		headH, _ = maxRemoteTXID(ctx, rawClient)
+		if headH > 0 {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if headH == 0 {
+		setOutcome(&res, outcomeInconclusive, "initial remote head never advanced > 0")
+		return res, nil
+	}
+
+	// Step 2: Block PUTs via proxy so Replica.monitor cannot upload pending local L0s,
+	// commit 3 local L0 files, delete the middle pending local L0, then unblock PUTs.
+	// Replica.monitor will hit LTXError (missing local file) and trigger AutoRecover -> ResetLocalState.
+	proxy.SetMode("503", "PUT")
+	for i := 0; i < 3; i++ {
+		if err := insertRows(ctx, sqldb, 20+i, 1, 512); err != nil {
+			return res, fmt.Errorf("pending insert %d: %w", i, err)
+		}
+		if err := db.Sync(ctx); err != nil {
+			return res, fmt.Errorf("local sync %d: %w", i, err)
+		}
+	}
+	l0Dir := db.LTXLevelDir(0)
+	entries, err := os.ReadDir(l0Dir)
+	if err != nil {
+		return res, fmt.Errorf("read local L0 dir: %w", err)
+	}
+	var ltxNames []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".ltx") {
+			ltxNames = append(ltxNames, e.Name())
+		}
+	}
+	sort.Strings(ltxNames)
+	if len(ltxNames) < 2 {
+		setOutcome(&res, outcomeInconclusive, fmt.Sprintf("expected >=2 local L0 files, got %d", len(ltxNames)))
+		return res, nil
+	}
+	if err := os.Remove(filepath.Join(l0Dir, ltxNames[len(ltxNames)-2])); err != nil {
+		return res, fmt.Errorf("delete pending local L0: %w", err)
+	}
+	proxy.SetMode("", "")
+
+	// Wait for Replica.monitor to actually fire auto-recovery (ResetLocalState).
+	resetDeadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(resetDeadline) && !watcher.resetSeen.Load() {
+		time.Sleep(150 * time.Millisecond)
+	}
+	if !watcher.resetSeen.Load() {
+		setOutcome(&res, outcomeInconclusive, "auto-recovery did not fire within 15s (ResetLocalState never observed)")
+		return res, nil
+	}
+
+	// Step 3: Write 5 post-reset rows and sync (before ANY L9 snapshot runs!).
+	for i := 0; i < 5; i++ {
+		if err := insertRows(ctx, sqldb, 23+i, 1, 512); err != nil {
+			return res, fmt.Errorf("post-reset insert %d: %w", i, err)
+		}
+		if err := db.Sync(ctx); err != nil {
+			setOutcome(&res, outcomeFail, fmt.Sprintf("post-reset local sync %d failed: %v", i, err))
+			return res, nil
+		}
+	}
+	// Give Replica.monitor time to upload post-reset L0s.
+	var postHead ltx.TXID
+	pDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(pDeadline) {
+		postHead, _ = maxRemoteTXID(ctx, rawClient)
+		if postHead > headH {
+			// Check if restore matches yet.
+			srcD, _ := hashTableRows(ctx, dbPath)
+			rPath := filepath.Join(cfg.WorkDir, "restored-after-reset.db")
+			if err := restoreReplicaToPath(ctx, rawClient, rPath); err == nil {
+				if rd, err := hashTableRows(ctx, rPath); err == nil && rd.SHA256 == srcD.SHA256 && rd.Rows == srcD.Rows && rd.Integrity == "ok" {
+					break
+				}
+			}
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	if postHead <= headH {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("post-reset remote head stalled at %s (initial H=%s)", postHead, headH))
+		return res, nil
+	}
+	srcDigest, err := hashTableRows(ctx, dbPath)
+	if err != nil {
+		return res, err
+	}
+	restored1 := filepath.Join(cfg.WorkDir, "restored-after-reset.db")
+	if err := restoreReplicaToPath(ctx, rawClient, restored1); err != nil {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("restore after auto-recover failed: %v", err))
+		return res, nil
+	}
+	restDigest1, err := hashTableRows(ctx, restored1)
+	if err != nil {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("hash restored-after-reset: %v", err))
+		return res, nil
+	}
+	if restDigest1.SHA256 != srcDigest.SHA256 || restDigest1.Rows != srcDigest.Rows || restDigest1.Integrity != "ok" {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("post-reset restore mismatch: source=%+v restored=%+v (H=%s postHead=%s)", srcDigest, restDigest1, headH, postHead))
+		return res, nil
+	}
+
+	// Step 4: Outage sub-case — fault ONLY READs (GET/HEAD) while leaving PUTs open!
+	// A broken build that publishes without consulting the replica would upload a fresh TXID-1 file;
+	// fixed code must fail closed on checkDatabaseBehindReplica until reads recover.
+	headBeforeOutage := postHead
+	if err := db.ResetLocalState(ctx); err != nil {
+		return res, fmt.Errorf("ResetLocalState for outage case: %w", err)
+	}
+	proxy.ResetFaultCount()
+	proxy.SetMode("503", "READ")
+	if err := insertRows(ctx, sqldb, 28, 3, 512); err != nil {
+		return res, fmt.Errorf("outage insert: %w", err)
+	}
+	outageSyncErr := db.Sync(ctx)
+	faultedReads := proxy.faultedCount.Load()
+	if outageSyncErr == nil {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("expected error syncing after ResetLocalState during read outage, got nil (faulted_reads=%d)", faultedReads))
+		return res, nil
+	}
+	if faultedReads == 0 {
+		setOutcome(&res, outcomeInconclusive, "read-outage fault never observed any GET/HEAD requests")
+		return res, nil
+	}
+
+	// Unblock reads and verify automatic recovery + content hash match.
+	proxy.SetMode("", "")
+	if err := db.Sync(ctx); err != nil {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("recovery local sync failed: %v", err))
+		return res, nil
+	}
+	srcDigest2, err := hashTableRows(ctx, dbPath)
+	if err != nil {
+		return res, err
+	}
+	recovered := false
+	recDeadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(recDeadline) {
+		restored2 := filepath.Join(cfg.WorkDir, "restored-after-outage.db")
+		if err := restoreReplicaToPath(ctx, rawClient, restored2); err == nil {
+			if rd, err := hashTableRows(ctx, restored2); err == nil && rd.SHA256 == srcDigest2.SHA256 && rd.Rows == srcDigest2.Rows && rd.Integrity == "ok" {
+				recovered = true
+				break
+			}
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	if !recovered {
+		setOutcome(&res, outcomeFail, "post-outage restore did not converge to source content hash")
+		return res, nil
+	}
+
+	finalHead, _ := maxRemoteTXID(ctx, rawClient)
+	res.Stats["initial_head"] = uint64(headH)
+	res.Stats["post_reset_head"] = uint64(postHead)
+	res.Stats["head_before_outage"] = uint64(headBeforeOutage)
+	res.Stats["outage_faulted_reads"] = faultedReads
+	res.Stats["final_head"] = uint64(finalHead)
+	res.Stats["rows_verified"] = srcDigest2.Rows
+	setOutcome(&res, outcomePass, "")
+	return res, nil
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 1B: reset-snapshot-stress (PR #1759 — Opt-In Lock-Ordering Stress)
+// ---------------------------------------------------------------------------
+
+func dumpGoroutines() string {
+	buf := make([]byte, 1<<20)
+	n := runtime.Stack(buf, true)
+	return string(buf[:n])
+}
+
+func isBenignRaceErr(err error) bool {
+	if err == nil {
+		return true
+	}
+	s := err.Error()
+	return strings.Contains(s, "no position, waiting for data") ||
+		strings.Contains(s, "db not ready") ||
+		strings.Contains(s, "compaction too early") ||
+		strings.Contains(s, "SQLITE_BUSY") ||
+		strings.Contains(s, "database is locked")
+}
+
+func runResetSnapshotStress(ctx context.Context, cfg config) (result, error) {
+	res := baseResult(cfg, "reset-snapshot-stress")
+	prefix := strings.Trim(cfg.S3Prefix, "/") + "/reset-snapshot-stress"
+	rawClient := newS3Client(cfg, prefix, 0, 0)
+	if err := rawClient.DeleteAll(ctx); err != nil {
+		return res, fmt.Errorf("delete prefix: %w", err)
+	}
+
+	// IMPORTANT: Do NOT arm the gate before the seed sync — since #1514 the initial [1,1]
+	// file uploads directly to L9, which would consume the single-use gate early!
+	gate := newSnapshotGate(15 * time.Second)
+	gatedClient := &gatedSnapshotClient{ReplicaClient: rawClient, gate: gate}
+
+	dbPath := filepath.Join(cfg.WorkDir, "stress.db")
+	levels := litestream.CompactionLevels{
+		{Level: 0},
+		{Level: 1, Interval: 2 * time.Second},
+	}
+	db, store, sqldb, err := openLitestreamDB(ctx, dbPath, gatedClient, levels)
+	if err != nil {
+		return res, err
+	}
+	defer func() {
+		_ = sqldb.Close()
+		_ = store.Close(context.Background())
+	}()
+	watcher := newSharedLogWatcher()
+	store.Logger = slog.New(watcher)
+	db.Logger = slog.New(watcher)
+
+	if err := insertRows(ctx, sqldb, 0, 64, 2048); err != nil {
+		return res, fmt.Errorf("seed: %w", err)
+	}
+	if err := syncDB(ctx, db); err != nil {
+		return res, fmt.Errorf("initial sync: %w", err)
+	}
+	if gate.Engaged() {
+		setOutcome(&res, outcomeInconclusive, "gate was unexpectedly engaged during unarmed seed sync")
+		return res, nil
+	}
+
+	// Phase 1: Arm gate AFTER seed sync, hold L9 upload open, and assert PR #1759's
+	// core lock-ordering invariant: ResetLocalState MUST WAIT for the in-flight snapshot!
+	gate.SetHoldAfterBytes(1)
+	snapErrCh := make(chan error, 1)
+	go func() {
+		sctx, scancel := context.WithTimeout(ctx, 25*time.Second)
+		defer scancel()
+		_, err := db.Snapshot(sctx)
+		snapErrCh <- err
+	}()
+
+	select {
+	case <-gate.Held():
+	case err := <-snapErrCh:
+		setOutcome(&res, outcomeInconclusive, fmt.Sprintf("Phase 1 snapshot finished before engaging gate: %v", err))
+		return res, nil
+	case <-time.After(15 * time.Second):
+		setOutcome(&res, outcomeInconclusive, "Phase 1 L9 snapshot never reached gate")
+		return res, nil
+	case <-ctx.Done():
+		return res, ctx.Err()
+	}
+
+	resetErrCh := make(chan error, 1)
+	go func() {
+		rctx, rcancel := context.WithTimeout(ctx, 20*time.Second)
+		defer rcancel()
+		resetErrCh <- db.ResetLocalState(rctx)
+	}()
+
+	// While the L9 upload is held mid-stream, ResetLocalState MUST NOT complete!
+	select {
+	case err := <-resetErrCh:
+		gate.Release("reset-raced-past-held-snapshot")
+		<-snapErrCh
+		setOutcome(&res, outcomeFail, fmt.Sprintf("Phase 1 lock-order violation: ResetLocalState completed (err=%v) while L9 snapshot was still held mid-stream", err))
+		return res, nil
+	case <-time.After(1 * time.Second):
+		// Good! ResetLocalState is blocked waiting on snapshotGate!
+	}
+
+	gate.Release("contested-ordering-test")
+	if err := <-snapErrCh; err != nil {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("Phase 1 snapshot failed after release: %v", err))
+		return res, nil
+	}
+	select {
+	case err := <-resetErrCh:
+		if err != nil {
+			setOutcome(&res, outcomeFail, fmt.Sprintf("Phase 1 ResetLocalState failed after release: %v", err))
+			return res, nil
+		}
+	case <-time.After(15 * time.Second):
+		setOutcome(&res, outcomeFail, fmt.Sprintf("Phase 1 ResetLocalState deadlocked after gate release\n%s", tailString(dumpGoroutines(), 2000)))
+		return res, nil
+	}
+	if !gate.Engaged() || gate.ReleaseReason() != "contested-ordering-test" {
+		setOutcome(&res, outcomeInconclusive, fmt.Sprintf("Phase 1 gate not properly engaged (engaged=%v reason=%q)", gate.Engaged(), gate.ReleaseReason()))
+		return res, nil
+	}
+
+	// Phase 2: Interleaved rounds (writes + L0 sync + L1 compact + L9 snapshot + ResetLocalState)
+	// with strict deadlock detection (any context.DeadlineExceeded FAILS immediately!).
+	// Replace the gated client with rawClient so there is no data race on gate.holdAfterBytes.
+	db.Replica.Client = rawClient
+	nextID := 64
+	rounds := intEnv("ONE_SHOT_STRESS_ROUNDS", 6)
+	for round := 0; round < rounds; round++ {
+		rctx, rcancel := context.WithTimeout(ctx, 15*time.Second)
+		var wg sync.WaitGroup
+		errCh := make(chan error, 8)
+
+		wg.Add(1)
+		go func(startID int) {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				if err := insertRows(rctx, sqldb, startID+j, 1, 1024); err != nil && !isBenignRaceErr(err) {
+					errCh <- fmt.Errorf("writer: %w", err)
+					return
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+		}(nextID)
+		nextID += 5
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := syncDB(rctx, db); err != nil && !isBenignRaceErr(err) {
+				errCh <- fmt.Errorf("sync: %w", err)
+			}
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := db.Snapshot(rctx); err != nil && !isBenignRaceErr(err) {
+				errCh <- fmt.Errorf("snapshot: %w", err)
+			}
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := store.CompactDB(rctx, db, levels[1]); err != nil && !isBenignRaceErr(err) && !strings.Contains(err.Error(), "no files") {
+				errCh <- fmt.Errorf("compact: %w", err)
+			}
+		}()
+		if round%2 == 1 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := db.ResetLocalState(rctx); err != nil && !isBenignRaceErr(err) {
+					errCh <- fmt.Errorf("reset: %w", err)
+				}
+			}()
+		}
+
+		wg.Wait()
+		rcancel()
+		close(errCh)
+		for e := range errCh {
+			if e != nil {
+				if strings.Contains(e.Error(), "context deadline exceeded") {
+					setOutcome(&res, outcomeFail, fmt.Sprintf("round %d deadlock/timeout: %v\n%s", round, e, tailString(dumpGoroutines(), 2000)))
+					return res, nil
+				}
+				setOutcome(&res, outcomeFail, fmt.Sprintf("round %d: %v", round, e))
+				return res, nil
+			}
+		}
+	}
+
+	// Final quiesced write, sync, and content-hash verification.
+	if err := insertRows(ctx, sqldb, nextID, 5, 1024); err != nil {
+		return res, fmt.Errorf("final insert: %w", err)
+	}
+	if err := syncDB(ctx, db); err != nil {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("final sync failed: %v", err))
+		return res, nil
+	}
+	srcDigest, err := hashTableRows(ctx, dbPath)
+	if err != nil {
+		return res, err
+	}
+	restoredPath := filepath.Join(cfg.WorkDir, "stress-restored.db")
+	if err := restoreReplicaToPath(ctx, rawClient, restoredPath); err != nil {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("final restore failed: %v", err))
+		return res, nil
+	}
+	restDigest, err := hashTableRows(ctx, restoredPath)
+	if err != nil {
+		return res, err
+	}
+	if restDigest.SHA256 != srcDigest.SHA256 || restDigest.Rows != srcDigest.Rows || restDigest.Integrity != "ok" {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("final restore mismatch: source=%+v restored=%+v", srcDigest, restDigest))
+		return res, nil
+	}
+
+	res.Stats["phase1_gate_release_reason"] = gate.ReleaseReason()
+	res.Stats["rounds"] = rounds
+	res.Stats["rows_verified"] = restDigest.Rows
+	res.Stats["snapshot_barrier_busy_logs"] = watcher.busyCount.Load()
+	setOutcome(&res, outcomePass, "")
+	return res, nil
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3: live-db-replace (PR #1783 — Real CLI)
+// ---------------------------------------------------------------------------
+
+func runLiveDBReplace(ctx context.Context, cfg config) (result, error) {
+	res := baseResult(cfg, "live-db-replace")
+	if cfg.LitestreamBin == "" {
+		setOutcome(&res, outcomeInconclusive, "--litestream-bin is required for live-db-replace")
+		return res, nil
+	}
+
+	subCases := []string{"rename", "restore-force"}
+	subStats := make(map[string]any, len(subCases))
+
+	for _, mode := range subCases {
+		subDir := filepath.Join(cfg.WorkDir, mode)
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			return res, err
+		}
+		prefix := strings.Trim(cfg.S3Prefix, "/") + "/" + mode
+		client := newS3Client(cfg, prefix, 0, 0)
+		if err := client.DeleteAll(ctx); err != nil {
+			return res, fmt.Errorf("%s: delete prefix: %w", mode, err)
+		}
+
+		// Step 1: Create DB A (320 rows, 4 KiB pages), checkpoint into main file, quiesce.
+		dbAPath := filepath.Join(subDir, "app.db")
+		sqldbA, err := openSQLDB(dbAPath)
+		if err != nil {
+			return res, fmt.Errorf("%s: open A: %w", mode, err)
+		}
+		if err := insertRows(ctx, sqldbA, 0, 320, 2048); err != nil {
+			_ = sqldbA.Close()
+			return res, fmt.Errorf("%s: seed A: %w", mode, err)
+		}
+		if _, err := sqldbA.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+			_ = sqldbA.Close()
+			return res, fmt.Errorf("%s: checkpoint A: %w", mode, err)
+		}
+		_ = sqldbA.Close()
+		digestA, err := hashTableRows(ctx, dbAPath)
+		if err != nil {
+			return res, err
+		}
+
+		// Create DB B STRICTLY SMALLER than A (same 4 KiB page size) — larger B masks bug via EOF.
+		dbBPath := filepath.Join(subDir, "replacement-b.db")
+		sqldbB, err := openSQLDB(dbBPath)
+		if err != nil {
+			return res, fmt.Errorf("%s: open B: %w", mode, err)
+		}
+		if err := insertRows(ctx, sqldbB, 10000, 12, 512); err != nil {
+			_ = sqldbB.Close()
+			return res, fmt.Errorf("%s: seed B: %w", mode, err)
+		}
+		if _, err := sqldbB.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+			_ = sqldbB.Close()
+			return res, fmt.Errorf("%s: checkpoint B: %w", mode, err)
+		}
+		_ = sqldbB.Close()
+		statA, errA := os.Stat(dbAPath)
+		statB, errB := os.Stat(dbBPath)
+		if errA != nil || errB != nil {
+			setOutcome(&res, outcomeInconclusive, fmt.Sprintf("%s: stat A/B failed: errA=%v errB=%v", mode, errA, errB))
+			return res, nil
+		}
+		if statB.Size() >= statA.Size() {
+			setOutcome(&res, outcomeInconclusive, fmt.Sprintf("%s: B (%d) must be smaller than A (%d)", mode, statB.Size(), statA.Size()))
+			return res, nil
+		}
+
+		// For restore-force, replicate B to a separate prefix so `litestream restore -force` overwrites A with B.
+		bPrefix := prefix + "-b"
+		bClient := newS3Client(cfg, bPrefix, 0, 0)
+		if mode == "restore-force" {
+			_ = bClient.DeleteAll(ctx)
+			dbB, storeB, _, err := openLitestreamDB(ctx, dbBPath, bClient, litestream.CompactionLevels{{Level: 0}})
+			if err != nil {
+				return res, err
+			}
+			if err := syncDB(ctx, dbB); err != nil {
+				_ = storeB.Close(ctx)
+				return res, err
+			}
+			_ = storeB.Close(ctx)
+		}
+
+		// Step 2: Start real `litestream replicate` CLI on DB A.
+		cfgYAML := fmt.Sprintf(`dbs:
+  - path: %s
+    monitor-interval: 200ms
+    replica:
+      type: s3
+      bucket: %s
+      path: %s
+      endpoint: %s
+      region: us-east-1
+      force-path-style: true
+      sign-payload: false
+      sync-interval: 200ms
+`, dbAPath, cfg.S3Bucket, prefix, cfg.S3Endpoint)
+		cfgPath := filepath.Join(subDir, "litestream.yml")
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			return res, err
+		}
+
+		startCLI := func() (*exec.Cmd, *syncBuffer, context.CancelFunc, error) {
+			cctx, ccancel := context.WithCancel(ctx)
+			cmd := exec.CommandContext(cctx, cfg.LitestreamBin, "replicate", "-config", cfgPath)
+			cmd.Env = append(os.Environ(),
+				"AWS_ACCESS_KEY_ID="+firstNonEmpty(os.Getenv("AWS_ACCESS_KEY_ID"), "minioadmin"),
+				"AWS_SECRET_ACCESS_KEY="+firstNonEmpty(os.Getenv("AWS_SECRET_ACCESS_KEY"), "minioadmin"),
+			)
+			buf := &syncBuffer{}
+			cmd.Stdout = buf
+			cmd.Stderr = buf
+			if err := cmd.Start(); err != nil {
+				ccancel()
+				return nil, nil, nil, err
+			}
+			return cmd, buf, ccancel, nil
+		}
+
+		cmd, logBuf, cancelCLI, err := startCLI()
+		if err != nil {
+			return res, fmt.Errorf("%s: start replicate: %w", mode, err)
+		}
+		exited := make(chan error, 1)
+		go func() { exited <- cmd.Wait() }()
+
+		var headH ltx.TXID
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			headH, _ = maxRemoteTXID(ctx, client)
+			if headH > 0 {
+				break
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+		if headH == 0 {
+			cancelCLI()
+			<-exited
+			setOutcome(&res, outcomeInconclusive, fmt.Sprintf("%s: initial CLI sync never reached remote; log: %s", mode, tailString(logBuf.String(), 600)))
+			return res, nil
+		}
+		time.Sleep(1 * time.Second)
+		headH, _ = maxRemoteTXID(ctx, client)
+
+		// Step 3: Replace live DB A with smaller DB B while CLI is running.
+		if mode == "rename" {
+			_ = os.Remove(dbAPath + "-wal")
+			_ = os.Remove(dbAPath + "-shm")
+			if err := os.Rename(dbBPath, dbAPath); err != nil {
+				cancelCLI()
+				<-exited
+				return res, fmt.Errorf("rename B over A: %w", err)
+			}
+		} else {
+			bURL := fmt.Sprintf("s3://%s/%s?endpoint=%s&force-path-style=true&region=us-east-1", cfg.S3Bucket, bPrefix, url.QueryEscape(cfg.S3Endpoint))
+			rcmd := exec.CommandContext(ctx, cfg.LitestreamBin, "restore", "-force", "-o", dbAPath, bURL)
+			rcmd.Env = append(os.Environ(),
+				"AWS_ACCESS_KEY_ID="+firstNonEmpty(os.Getenv("AWS_ACCESS_KEY_ID"), "minioadmin"),
+				"AWS_SECRET_ACCESS_KEY="+firstNonEmpty(os.Getenv("AWS_SECRET_ACCESS_KEY"), "minioadmin"),
+			)
+			if out, err := rcmd.CombinedOutput(); err != nil {
+				cancelCLI()
+				<-exited
+				return res, fmt.Errorf("restore -force: %v: %s", err, string(out))
+			}
+		}
+
+		// Keep application connection to B OPEN across multiple monitor intervals so B's WAL
+		// stays alive (closing it would delete the WAL and mask the pre-fix mixed-page bug!).
+		sqldbNew, err := openSQLDB(dbAPath)
+		if err != nil {
+			cancelCLI()
+			<-exited
+			return res, fmt.Errorf("%s: open replaced db: %w", mode, err)
+		}
+		for i := 0; i < 6; i++ {
+			if err := insertRows(ctx, sqldbNew, 20000+i*5, 5, 512); err != nil {
+				_ = sqldbNew.Close()
+				cancelCLI()
+				<-exited
+				return res, fmt.Errorf("%s: write replaced db %d: %w", mode, i, err)
+			}
+			time.Sleep(400 * time.Millisecond)
+		}
+		_ = sqldbNew.Close()
+		digestBPostWrite, err := hashTableRows(ctx, dbAPath)
+		if err != nil {
+			cancelCLI()
+			<-exited
+			return res, err
+		}
+
+		// CLI must stay alive (monitor logs error, backs off, keeps running).
+		select {
+		case err := <-exited:
+			setOutcome(&res, outcomeFail, fmt.Sprintf("%s: replicate exited unexpectedly (%v); log: %s", mode, err, tailString(logBuf.String(), 600)))
+			return res, nil
+		default:
+		}
+
+		// Evaluate all 3 signals together:
+		// (1) verifyFileIdentity error logged (either "database file replaced" or "stat database path",
+		//     accounting for upstream's 30s SyncErrorLogInterval during restore -force),
+		// (2) remote TXID did NOT advance past H,
+		// (3) remote backup A remains 100% intact.
+		logs := logBuf.String()
+		detected := strings.Contains(logs, "database file replaced") ||
+			(mode == "restore-force" && strings.Contains(logs, "stat database path"))
+		postHead, err := maxRemoteTXID(ctx, client)
+		if err != nil {
+			cancelCLI()
+			<-exited
+			return res, err
+		}
+		restoredA := filepath.Join(subDir, "restored-a.db")
+		restoreAErr := restoreReplicaToPath(ctx, client, restoredA)
+		var restDigestA tableDigest
+		if restoreAErr == nil {
+			restDigestA, restoreAErr = hashTableRows(ctx, restoredA)
+		}
+		backupIntact := restoreAErr == nil && restDigestA.SHA256 == digestA.SHA256 && restDigestA.Rows == digestA.Rows && restDigestA.Integrity == "ok"
+
+		if postHead > headH || !backupIntact || !detected {
+			cancelCLI()
+			<-exited
+			setOutcome(&res, outcomeFail, fmt.Sprintf("%s: detected=%v head=%s->%s backupIntact=%v restoreAErr=%v; log: %s",
+				mode, detected, headH, postHead, backupIntact, restoreAErr, tailString(logs, 600)))
+			return res, nil
+		}
+
+		// Step 4: Operator recovery — stop CLI, clear stale local metadata and replica for A
+		// (A's backup was already verified intact above), restart CLI on B, and verify restore equals B.
+		cancelCLI()
+		<-exited
+
+		_ = os.RemoveAll(metaDirForDB(dbAPath))
+		_ = client.DeleteAll(ctx)
+		cmd2, logBuf2, cancelCLI2, err := startCLI()
+		if err != nil {
+			return res, fmt.Errorf("%s: restart CLI on B: %w", mode, err)
+		}
+		exited2 := make(chan error, 1)
+		go func() { exited2 <- cmd2.Wait() }()
+
+		recovered := false
+		recDeadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(recDeadline) {
+			curHead, _ := maxRemoteTXID(ctx, client)
+			if curHead > 0 {
+				restoredB := filepath.Join(subDir, "restored-b.db")
+				if err := restoreReplicaToPath(ctx, client, restoredB); err == nil {
+					if rd, err := hashTableRows(ctx, restoredB); err == nil && rd.SHA256 == digestBPostWrite.SHA256 && rd.Rows == digestBPostWrite.Rows && rd.Integrity == "ok" {
+						recovered = true
+						break
+					}
+				}
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		cancelCLI2()
+		<-exited2
+		if !recovered {
+			setOutcome(&res, outcomeFail, fmt.Sprintf("%s: operator restart recovery on B did not converge; log: %s", mode, tailString(logBuf2.String(), 600)))
+			return res, nil
+		}
+
+		subStats[mode] = map[string]any{
+			"a_bytes":       statA.Size(),
+			"b_bytes":       statB.Size(),
+			"head_h":        uint64(headH),
+			"post_head":     uint64(postHead),
+			"detected":      detected,
+			"backup_intact": backupIntact,
+			"recovered_b":   recovered,
+		}
+	}
+
+	res.Stats["subcases"] = subStats
+	setOutcome(&res, outcomePass, "")
+	return res, nil
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 5: idle-heartbeat-outage (Issue #1790 / PR #1794)
+// ---------------------------------------------------------------------------
+
+func newFastHeartbeatClient(url string, interval, timeout time.Duration) *litestream.HeartbeatClient {
+	hb := litestream.NewHeartbeatClient(url, interval)
+	// NewHeartbeatClient clamps interval to MinHeartbeatInterval (1m); override for fast rig calibration.
+	hb.Interval = interval
+	hb.Timeout = timeout
+	return hb
+}
+
+func runIdleHeartbeatOutage(ctx context.Context, cfg config) (result, error) {
+	res := baseResult(cfg, "idle-heartbeat-outage")
+	proxy, err := startSwitchableFaultProxy(cfg.S3Endpoint)
+	if err != nil {
+		return res, err
+	}
+	defer proxy.Close()
+
+	var pings atomic.Int64
+	hbLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return res, err
+	}
+	hbSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pings.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})}
+	go func() { _ = hbSrv.Serve(hbLn) }()
+	defer func() {
+		sctx, scancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer scancel()
+		_ = hbSrv.Shutdown(sctx)
+	}()
+	hbURL := "http://" + hbLn.Addr().String() + "/ping"
+
+	prefix := strings.Trim(cfg.S3Prefix, "/") + "/idle-hb"
+	rawDirect := newS3Client(cfg, prefix, 0, 0)
+	if err := rawDirect.DeleteAll(ctx); err != nil {
+		return res, fmt.Errorf("delete prefix: %w", err)
+	}
+
+	// Raw *lss3.ReplicaClient through HTTP proxy (no wrapper!) so #1794 Probe type assertion works.
+	s3Client := newS3ClientAt(cfg, proxy.endpoint, prefix)
+	dbPath := filepath.Join(cfg.WorkDir, "idle.db")
+	db := litestream.NewDB(dbPath)
+	db.MonitorInterval = 200 * time.Millisecond
+	db.Replica = litestream.NewReplica(db)
+	db.Replica.Client = s3Client
+	db.Replica.SyncInterval = 200 * time.Millisecond
+
+	store := litestream.NewStore([]*litestream.DB{db}, litestream.CompactionLevels{{Level: 0}})
+	store.CompactionMonitorEnabled = false
+	store.SetRetentionEnabled(false)
+	store.HeartbeatCheckInterval = 200 * time.Millisecond
+	store.Heartbeat = newFastHeartbeatClient(hbURL, 2*time.Second, 3*time.Second)
+	if err := store.Open(ctx); err != nil {
+		return res, fmt.Errorf("open store: %w", err)
+	}
+	store1Closed := false
+	defer func() {
+		if !store1Closed {
+			_ = store.Close(context.Background())
+		}
+	}()
+
+	sqldb, err := openSQLDB(dbPath)
+	if err != nil {
+		return res, err
+	}
+	if err := insertRows(ctx, sqldb, 0, 5, 256); err != nil {
+		_ = sqldb.Close()
+		return res, err
+	}
+	_ = sqldb.Close() // DB is completely idle from here on.
+
+	// Wait for >= 2 healthy pings within 8s to confirm the 2s cadence took effect.
+	preDeadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(preDeadline) && pings.Load() < 2 {
+		time.Sleep(200 * time.Millisecond)
+	}
+	prePings := pings.Load()
+	if prePings < 2 {
+		setOutcome(&res, outcomeInconclusive, fmt.Sprintf("expected >=2 pre-outage pings within 8s, got %d", prePings))
+		return res, nil
+	}
+	idlePos, _ := db.Pos()
+	idleTXID := idlePos.TXID
+
+	// Test all 4 fault modes on idle DB: 503, 403, reset, hang.
+	faultModes := []string{"503", "403", "reset", "hang"}
+	faultStats := make(map[string]any, len(faultModes))
+	for _, fm := range faultModes {
+		proxy.ResetFaultCount()
+		proxy.SetMode(fm, "")
+
+		grace := 3500 * time.Millisecond
+		if fm == "hang" {
+			grace = 6 * time.Second
+		}
+		time.Sleep(grace)
+
+		pingsStart := pings.Load()
+		time.Sleep(6500 * time.Millisecond) // > 3 heartbeat intervals (3 * 2s)
+		pingsDuring := pings.Load() - pingsStart
+		faultedReqs := proxy.faultedCount.Load()
+
+		proxy.SetMode("", "")
+		recStart := pings.Load()
+		recDeadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(recDeadline) && pings.Load() == recStart {
+			time.Sleep(200 * time.Millisecond)
+		}
+		recovered := pings.Load() > recStart
+
+		faultStats[fm] = map[string]any{
+			"pings_during_outage": pingsDuring,
+			"faulted_proxy_reqs":  faultedReqs,
+			"recovered":           recovered,
+		}
+		if pingsDuring > 0 {
+			res.Stats["faults"] = faultStats
+			setOutcome(&res, outcomeFail, fmt.Sprintf("idle DB sent %d healthy heartbeat pings during %s outage (faulted_reqs=%d)", pingsDuring, fm, faultedReqs))
+			return res, nil
+		}
+		if faultedReqs == 0 {
+			res.Stats["faults"] = faultStats
+			setOutcome(&res, outcomeInconclusive, fmt.Sprintf("fault mode %s never observed any proxy requests", fm))
+			return res, nil
+		}
+		if !recovered {
+			res.Stats["faults"] = faultStats
+			setOutcome(&res, outcomeFail, fmt.Sprintf("heartbeat did not recover automatically after %s cleared", fm))
+			return res, nil
+		}
+	}
+
+	if curPos, _ := db.Pos(); curPos.TXID != idleTXID {
+		setOutcome(&res, outcomeInconclusive, fmt.Sprintf("idle DB TXID changed during test (%s -> %s)", idleTXID, curPos.TXID))
+		return res, nil
+	}
+
+	// Two-DB partial outage: DB1 healthy (direct MinIO), DB2 unreachable (proxy 503) -> 0 pings allowed.
+	_ = store.Close(ctx)
+	store1Closed = true
+
+	proxy.ResetFaultCount()
+	proxy.SetMode("", "")
+	db2Path := filepath.Join(cfg.WorkDir, "idle2.db")
+	prefix2 := prefix + "-db2"
+	_ = newS3Client(cfg, prefix2, 0, 0).DeleteAll(ctx)
+
+	dbA := litestream.NewDB(dbPath)
+	dbA.MonitorInterval = 200 * time.Millisecond
+	dbA.Replica = litestream.NewReplica(dbA)
+	dbA.Replica.Client = newS3Client(cfg, prefix, 0, 0)
+	dbA.Replica.SyncInterval = 200 * time.Millisecond
+
+	dbB := litestream.NewDB(db2Path)
+	dbB.MonitorInterval = 200 * time.Millisecond
+	dbB.Replica = litestream.NewReplica(dbB)
+	dbB.Replica.Client = newS3ClientAt(cfg, proxy.endpoint, prefix2)
+	dbB.Replica.SyncInterval = 200 * time.Millisecond
+
+	store2 := litestream.NewStore([]*litestream.DB{dbA, dbB}, litestream.CompactionLevels{{Level: 0}})
+	store2.CompactionMonitorEnabled = false
+	store2.SetRetentionEnabled(false)
+	store2.HeartbeatCheckInterval = 200 * time.Millisecond
+	store2.Heartbeat = newFastHeartbeatClient(hbURL, 2*time.Second, 3*time.Second)
+	if err := store2.Open(ctx); err != nil {
+		return res, fmt.Errorf("open 2-db store: %w", err)
+	}
+	defer func() { _ = store2.Close(context.Background()) }()
+
+	sqldb2, err := openSQLDB(db2Path)
+	if err != nil {
+		return res, err
+	}
+	_ = insertRows(ctx, sqldb2, 0, 3, 256)
+	_ = sqldb2.Close()
+
+	pBefore2 := pings.Load()
+	d2 := time.Now().Add(8 * time.Second)
+	for time.Now().Before(d2) && pings.Load()-pBefore2 < 2 {
+		time.Sleep(200 * time.Millisecond)
+	}
+	if pings.Load()-pBefore2 < 2 {
+		setOutcome(&res, outcomeInconclusive, fmt.Sprintf("2-DB store did not emit >=2 pre-outage pings (got %d)", pings.Load()-pBefore2))
+		return res, nil
+	}
+
+	proxy.ResetFaultCount()
+	proxy.SetMode("503", "")
+	time.Sleep(3500 * time.Millisecond)
+	pStart2 := pings.Load()
+	time.Sleep(6500 * time.Millisecond)
+	pingsPartial := pings.Load() - pStart2
+	faultedPartial := proxy.faultedCount.Load()
+
+	proxy.SetMode("", "")
+	recStart2 := pings.Load()
+	recD2 := time.Now().Add(10 * time.Second)
+	for time.Now().Before(recD2) && pings.Load() == recStart2 {
+		time.Sleep(200 * time.Millisecond)
+	}
+	recovered2 := pings.Load() > recStart2
+
+	if pingsPartial > 0 {
+		setOutcome(&res, outcomeFail, fmt.Sprintf("2-DB partial outage sent %d healthy pings while DB2 replica returned 503", pingsPartial))
+		return res, nil
+	}
+	if faultedPartial == 0 {
+		setOutcome(&res, outcomeInconclusive, "2-DB partial outage never observed any faulted proxy requests")
+		return res, nil
+	}
+	if !recovered2 {
+		setOutcome(&res, outcomeFail, "2-DB store heartbeat did not recover after DB2 503 cleared")
+		return res, nil
+	}
+
+	res.Stats["pre_outage_pings"] = prePings
+	res.Stats["faults"] = faultStats
+	res.Stats["two_db_partial_outage_pings"] = pingsPartial
+	res.Stats["two_db_faulted_reqs"] = faultedPartial
+	setOutcome(&res, outcomePass, "")
+	return res, nil
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func tailString(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[len(s)-max:]
+}
