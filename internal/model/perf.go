@@ -85,7 +85,7 @@ func (d *DB) ListPerfRuns(limit int) ([]PerfRun, error) {
 	_ = rows.Close()
 
 	for i := range runs {
-		if err := d.enrichPerfRun(&runs[i]); err != nil {
+		if err := d.enrichPerfRun(&runs[i], false); err != nil {
 			return nil, err
 		}
 	}
@@ -105,13 +105,13 @@ func (d *DB) GetPerfRun(deploymentID int) (*PerfRun, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := d.enrichPerfRun(&r); err != nil {
+	if err := d.enrichPerfRun(&r, true); err != nil {
 		return nil, err
 	}
 	return &r, nil
 }
 
-func (d *DB) enrichPerfRun(r *PerfRun) error {
+func (d *DB) enrichPerfRun(r *PerfRun, includeEvidenceProfiles bool) error {
 	// 1. Resolve EndedAt: next deployment of the same source, or RC gate completion, or archive time if no running workers.
 	var nextStart sql.NullTime
 	err := d.queryRow(`
@@ -168,7 +168,7 @@ func (d *DB) enrichPerfRun(r *PerfRun) error {
 				r.EndedAt = &t
 			} else {
 				var lastHB sql.NullTime
-				if err := d.queryRow(`SELECT MAX(received_at) FROM evidence_runtime WHERE deployment_id = ?`, r.DeploymentID).Scan(&lastHB); err == nil && lastHB.Valid {
+				if err := d.queryRow(`SELECT MAX(received_at) FROM evidence_runtime WHERE source = ? AND deployment_id = ?`, r.Source, r.DeploymentID).Scan(&lastHB); err == nil && lastHB.Valid {
 					t := lastHB.Time.UTC()
 					r.EndedAt = &t
 				}
@@ -176,7 +176,7 @@ func (d *DB) enrichPerfRun(r *PerfRun) error {
 		}
 	}
 
-	// 4. Discover profiles from evidence_runtime, evidence_verifications, and workers.
+	// 4. Discover profiles from workers (always indexed & fast), plus evidence tables for single-run detail.
 	profileSet := make(map[string]struct{})
 	addProfile := func(p string) {
 		p = strings.TrimSpace(p)
@@ -185,14 +185,25 @@ func (d *DB) enrichPerfRun(r *PerfRun) error {
 		}
 	}
 
-	for _, q := range []struct {
+	profileQueries := []struct {
 		sql  string
 		args []any
 	}{
-		{`SELECT DISTINCT COALESCE(json_extract(identity_json, '$.profile_name'), '') FROM evidence_runtime WHERE deployment_id = ? AND json_valid(identity_json)`, []any{r.DeploymentID}},
-		{`SELECT DISTINCT COALESCE(NULLIF(evidence_profile, ''), json_extract(run_identity_json, '$.profile_name'), '') FROM evidence_verifications WHERE ` + verificationDeployment + ` = ?`, []any{r.DeploymentID}},
 		{`SELECT DISTINCT profile_name FROM workers WHERE source = ?`, []any{r.Source}},
-	} {
+	}
+	if includeEvidenceProfiles {
+		profileQueries = append(profileQueries,
+			struct {
+				sql  string
+				args []any
+			}{`SELECT DISTINCT COALESCE(json_extract(identity_json, '$.profile_name'), '') FROM evidence_runtime WHERE source = ? AND deployment_id = ? AND json_valid(identity_json)`, []any{r.Source, r.DeploymentID}},
+			struct {
+				sql  string
+				args []any
+			}{`SELECT DISTINCT COALESCE(NULLIF(evidence_profile, ''), json_extract(run_identity_json, '$.profile_name'), '') FROM evidence_verifications WHERE evidence_source = ? AND ` + verificationDeployment + ` = ?`, []any{r.Source, r.DeploymentID}},
+		)
+	}
+	for _, q := range profileQueries {
 		prows, err := d.query(q.sql, q.args...)
 		if err != nil {
 			return err
