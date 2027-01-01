@@ -157,6 +157,7 @@ func main() {
 	api := orchestrator.NewAPIWithContext(ctx, db, fly, metrics, alerts, mgr, deployer)
 	go api.WarmDashboard()
 	go db.WarmRecentPerfBuckets(12)
+	go db.RefreshLitestreamReleaseTags(ctx)
 
 	mux := http.NewServeMux()
 	mux.Handle("POST /webhooks/github", webhookHandler)

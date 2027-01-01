@@ -1309,12 +1309,18 @@ func buildPerfPickerOptions(runs []model.PerfRun, now time.Time) (active, archiv
 		dur := formatPerfRunDuration(perfRunDuration(r, now))
 		ref := perfRunDisplayRef(r)
 		short := trimSHA(r.LitestreamSHA)
-		var label string
+		if len(short) > 8 {
+			short = short[:8]
+		}
+		head := fmt.Sprintf("#%d · %s", r.DeploymentID, ref)
+		if short != "" && !strings.Contains(ref, short) {
+			head += " · " + short
+		}
 		if r.EndedAt == nil {
-			label = fmt.Sprintf("#%d · %s · %s · %s · active", r.DeploymentID, ref, short, dur)
+			label := fmt.Sprintf("%s · %s · running", head, dur)
 			active = append(active, perfRunOption{DeploymentID: r.DeploymentID, Label: label, Active: true})
 		} else {
-			label = fmt.Sprintf("#%d · %s · %s · %s · ended %s", r.DeploymentID, ref, short, dur, r.EndedAt.UTC().Format("Jan 2"))
+			label := fmt.Sprintf("%s · %s · ended %s", head, dur, r.EndedAt.UTC().Format("Jan 2"))
 			archived = append(archived, perfRunOption{DeploymentID: r.DeploymentID, Label: label, Active: false})
 		}
 	}

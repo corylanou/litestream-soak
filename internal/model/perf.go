@@ -1,11 +1,13 @@
 package model
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"slices"
 	"sort"
 	"strings"
@@ -16,6 +18,139 @@ import (
 )
 
 const perfBucketSeconds = 300 // 5-minute materialized buckets
+
+var knownLitestreamReleaseTags = map[string]string{
+	"dd363f050aad4e6c901e16a5d2f6c8790ec093da": "v0.5.22",
+	"e641bf355a6d0242970f55a5cb60677f890e85a1": "v0.5.21",
+	"f0d0c5de5cb274932a64e719302478e2710988ba": "v0.5.20",
+	"d6427461176366926fa89f75d24fe78c7a68b69b": "v0.5.19",
+	"057d39564c75ebd67ba042410a7ffa05ad4c242d": "v0.5.18",
+	"ccd326c175b583b5e82893a6078f06dcef5fba3f": "v0.5.17",
+	"6d61ef5d007756d62e473daee4c760ac395a55c6": "v0.5.16",
+	"4e3f0c0f98a8808788c721b3637b41e7f9ce4a9c": "v0.5.15",
+	"2b340132ec7ea5bd9863ca6fef010bb484076e00": "v0.5.14",
+	"0a2a39f1823b17df057b368e2beb9b21a984304f": "v0.5.13",
+	"4784cc97e9fb0f3a3acb8101f2be2df3486c24ce": "v0.5.12",
+	"016c368704e63db0088b9b61e2e96c0019f11832": "v0.5.11",
+	"ae88b164dd6304bcbb654a681df767ee59042eed": "v0.5.10",
+	"aa81289ee77dd3d92a8f6a60369b1f1826d03c5a": "v0.5.9",
+	"7265b6b4ee9632346ebc18d8647015466302465d": "v0.5.8",
+	"2a0335490db46a347e1f546991862a3a87add7f6": "v0.5.7",
+	"7a38f8b5d9a94044bbb65ea88db63cba8ef5b2e2": "v0.5.6",
+	"803aad1704ccd8fc002f437872ef62e9c1ee0efd": "v0.5.5",
+	"d1688406ab89f15dcb2daf22f0a9ad687042ea4e": "v0.5.4",
+	"111443ace8d2c22722fb8bbd7c213296a14781b3": "v0.5.3",
+	"34fc7def4994b66ef9c234fef6b2838068dab586": "v0.5.2",
+	"6465f6b18bb0f87c50c4f5ea83e830f535b30618": "v0.5.1",
+	"4e7ca3d82c2c018ac20a4af385af3a3fd9e52183": "v0.5.0",
+}
+
+func lookupReleaseTag(tags map[string]string, sha string) string {
+	sha = strings.ToLower(strings.TrimSpace(sha))
+	if sha == "" {
+		return ""
+	}
+	if tag, ok := tags[sha]; ok {
+		return tag
+	}
+	if len(sha) >= 8 {
+		if tag, ok := tags[sha[:8]]; ok {
+			return tag
+		}
+	}
+	return ""
+}
+
+func (d *DB) loadReleaseTagMap() map[string]string {
+	tags := make(map[string]string, len(knownLitestreamReleaseTags)*2)
+	add := func(sha, tag string) {
+		sha = strings.ToLower(strings.TrimSpace(sha))
+		tag = strings.TrimSpace(tag)
+		if sha == "" || tag == "" {
+			return
+		}
+		tags[sha] = tag
+		if len(sha) >= 8 {
+			tags[sha[:8]] = tag
+		}
+	}
+	for sha, tag := range knownLitestreamReleaseTags {
+		add(sha, tag)
+	}
+	if rows, err := d.query(`SELECT sha, tag FROM litestream_release_tags`); err == nil {
+		for rows.Next() {
+			var sha, tag string
+			if scanErr := rows.Scan(&sha, &tag); scanErr == nil {
+				add(sha, tag)
+			}
+		}
+		_ = rows.Close()
+	}
+	return tags
+}
+
+// RefreshLitestreamReleaseTags seeds known v0.5.x release tags and opportunistically
+// refreshes newer tags from the GitHub API into litestream_release_tags.
+func (d *DB) RefreshLitestreamReleaseTags(ctx context.Context) {
+	upsert := func(entries map[string]string) {
+		if len(entries) == 0 {
+			return
+		}
+		tx, err := d.writer.Begin()
+		if err != nil {
+			return
+		}
+		defer func() { _ = tx.Rollback() }()
+		stmt, err := tx.Prepare(`
+			INSERT INTO litestream_release_tags (sha, tag, updated_at)
+			VALUES (?, ?, datetime('now'))
+			ON CONFLICT(sha) DO UPDATE SET tag = excluded.tag, updated_at = datetime('now')
+		`)
+		if err != nil {
+			return
+		}
+		for sha, tag := range entries {
+			_, _ = stmt.Exec(strings.ToLower(strings.TrimSpace(sha)), strings.TrimSpace(tag))
+		}
+		_ = stmt.Close()
+		_ = tx.Commit()
+	}
+
+	upsert(knownLitestreamReleaseTags)
+
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://api.github.com/repos/benbjohnson/litestream/tags?per_page=100", nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "litestream-soak-ctl")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	var ghTags []struct {
+		Name   string `json:"name"`
+		Commit struct {
+			SHA string `json:"sha"`
+		} `json:"commit"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&ghTags); err != nil {
+		return
+	}
+	fetched := make(map[string]string, len(ghTags))
+	for _, t := range ghTags {
+		if strings.HasPrefix(t.Name, "v") && t.Commit.SHA != "" {
+			fetched[t.Commit.SHA] = t.Name
+		}
+	}
+	upsert(fetched)
+}
 
 type PerfRun struct {
 	DeploymentID  int        `json:"deployment_id"`
@@ -247,6 +382,14 @@ func (d *DB) ListPerfRuns(limit int) ([]PerfRun, error) {
 		_ = brows.Close()
 	}
 
+	releaseTags := d.loadReleaseTagMap()
+	mainSHAs := make(map[string]bool)
+	for _, rr := range rawRuns {
+		if rr.run.Source == "main" && rr.run.LitestreamSHA != "" {
+			mainSHAs[strings.ToLower(rr.run.LitestreamSHA)] = true
+		}
+	}
+
 	runs := make([]PerfRun, 0, len(rawRuns))
 	for _, rr := range rawRuns {
 		r := rr.run
@@ -262,6 +405,11 @@ func (d *DB) ListPerfRuns(limit int) ([]PerfRun, error) {
 				t := *gm.completedAt
 				r.EndedAt = &t
 			}
+		}
+		if tag := lookupReleaseTag(releaseTags, r.LitestreamSHA); tag != "" {
+			r.LitestreamRef = tag
+		} else if r.Source == "main" || (strings.HasPrefix(r.Source, "rc-") && mainSHAs[strings.ToLower(r.LitestreamSHA)]) {
+			r.LitestreamRef = "main"
 		}
 		if r.EndedAt == nil && activeBySource[r.Source] == 0 {
 			if at, ok := archiveByDep[r.DeploymentID]; ok {
@@ -395,6 +543,18 @@ func (d *DB) getPerfRunBase(deploymentID int) (*PerfRun, error) {
 				t := completedAt.Time.UTC()
 				r.EndedAt = &t
 			}
+		}
+	}
+
+	releaseTags := d.loadReleaseTagMap()
+	if tag := lookupReleaseTag(releaseTags, r.LitestreamSHA); tag != "" {
+		r.LitestreamRef = tag
+	} else if r.Source == "main" {
+		r.LitestreamRef = "main"
+	} else if strings.HasPrefix(r.Source, "rc-") && r.LitestreamSHA != "" {
+		var mainMatch int
+		if err := d.queryRow(`SELECT COUNT(*) FROM deployments WHERE source = 'main' AND litestream_sha = ?`, r.LitestreamSHA).Scan(&mainMatch); err == nil && mainMatch > 0 {
+			r.LitestreamRef = "main"
 		}
 	}
 	return &r, nil

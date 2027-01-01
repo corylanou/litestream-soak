@@ -194,6 +194,12 @@ CREATE TABLE IF NOT EXISTS perf_backfill_state (
     updated_at DATETIME NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS litestream_release_tags (
+    sha TEXT PRIMARY KEY,
+    tag TEXT NOT NULL,
+    updated_at DATETIME NOT NULL DEFAULT (datetime('now'))
+);
+
 DROP INDEX IF EXISTS idx_verifications_worker;
 CREATE INDEX IF NOT EXISTS idx_verifications_worker_started ON verifications(worker_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_verifications_worker_failed_started ON verifications(worker_id, passed, status, started_at DESC);
