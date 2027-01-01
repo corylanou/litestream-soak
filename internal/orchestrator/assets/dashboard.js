@@ -17,7 +17,9 @@
     green: css.getPropertyValue("--green").trim() || "#3fb950",
     amber: css.getPropertyValue("--amber").trim() || "#d29922",
     red: css.getPropertyValue("--red").trim() || "#f85149",
-    blue: css.getPropertyValue("--blue").trim() || "#58a6ff"
+    blue: css.getPropertyValue("--blue").trim() || "#58a6ff",
+    seriesA: css.getPropertyValue("--series-a").trim() || "#4493f8",
+    seriesB: css.getPropertyValue("--series-b").trim() || "#c48a14"
   };
 
   function absoluteURL(path) {
@@ -184,6 +186,83 @@
         options: wdOpts
       }));
     }
+
+    initCompareCharts(data);
+  }
+
+  function formatCompareValue(v, unit) {
+    if (v == null) return "";
+    if (unit === "pct") return (Math.round(v * 10) / 10) + "%";
+    if (unit === "mb") return Math.round(v) + " MB";
+    if (unit === "ms") return durationLabel(v);
+    return String(v);
+  }
+
+  function initCompareCharts(data) {
+    if (!data || !data.compare || !data.compare.charts) return;
+    var canvases = document.querySelectorAll("canvas[data-compare-chart]");
+    canvases.forEach(function (canvas) {
+      var id = canvas.getAttribute("data-compare-chart");
+      var spec = data.compare.charts[id];
+      if (!spec || !spec.series || !spec.series.length) return;
+      var opts = baseOptions();
+      opts.parsing = false;
+      opts.plugins.legend = {
+        display: true,
+        labels: {
+          color: theme.text,
+          boxWidth: 18,
+          boxHeight: 0,
+          font: { size: 11 }
+        }
+      };
+      opts.scales.x = {
+        type: "linear",
+        min: 0,
+        ticks: {
+          color: theme.faint,
+          font: { size: 10 },
+          maxRotation: 0,
+          maxTicksLimit: 8,
+          callback: function (v) { return v + "h"; }
+        },
+        grid: { display: false }
+      };
+      if (data.compare.max_hours && data.compare.max_hours > 0) {
+        opts.scales.x.max = data.compare.max_hours;
+      }
+      opts.scales.y.beginAtZero = true;
+      opts.scales.y.ticks.maxTicksLimit = 5;
+      opts.scales.y.ticks.callback = function (v) { return formatCompareValue(v, spec.unit); };
+      opts.plugins.tooltip.backgroundColor = "#1c2129";
+      opts.plugins.tooltip.borderColor = "#30363d";
+      opts.plugins.tooltip.borderWidth = 1;
+      opts.plugins.tooltip.callbacks = {
+        title: function (items) {
+          if (!items.length) return "";
+          return "elapsed " + Number(items[0].parsed.x).toFixed(2) + "h";
+        },
+        label: function (ctx) {
+          return ctx.dataset.label + ": " + formatCompareValue(ctx.parsed.y, spec.unit);
+        }
+      };
+      var datasets = spec.series.map(function (s) {
+        var color = s.run === "b" ? theme.seriesB : theme.seriesA;
+        var ds = lineDataset(
+          s.label,
+          (s.points || []).map(function (pt) { return { x: pt[0], y: pt[1] }; }),
+          color,
+          !!s.dashed
+        );
+        ds.borderWidth = 2;
+        return ds;
+      });
+      charts.push(new Chart(canvas, {
+        type: "line",
+        data: { datasets: datasets },
+        options: opts
+      }));
+    });
   }
 
   function applyFleetView() {

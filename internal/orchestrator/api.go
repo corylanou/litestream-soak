@@ -313,6 +313,7 @@ func (a *API) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /ui", a.handleHome)
 	mux.HandleFunc("GET /ui/partials/home", a.handleHomePartial)
 	mux.HandleFunc("GET /ui/help", a.handleHelpPage)
+	mux.HandleFunc("GET /ui/compare", a.handleComparePage)
 	mux.HandleFunc("GET /ui/workers/{id}", a.handleWorkerPage)
 	mux.HandleFunc("GET /api/workers", a.handleListWorkers)
 	mux.HandleFunc("GET /api/worker-summaries", a.handleListWorkerSummaries)
@@ -347,4 +348,7 @@ func (a *API) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/failures", a.handleListFailures)
 	mux.HandleFunc("GET /api/alerts", a.handleListAlerts)
 	mux.HandleFunc("GET /api/cost-meter", a.handleCostMeter)
+	mux.HandleFunc("GET /api/perf/runs", a.handleListPerfRuns)
+	mux.HandleFunc("GET /api/perf/compare", a.handleGetPerfCompare)
+	mux.HandleFunc("POST /api/perf/benchmarks", a.handleIngestPerfBenchmarks)
 }

@@ -1,0 +1,314 @@
+{{define "compare"}}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <title>Compare runs · Litestream Soak</title>
+  <link rel="stylesheet" href="/assets/dashboard.css?v={{assetVersion}}">
+  <script src="/assets/chart.umd.min.js?v={{assetVersion}}" defer></script>
+  <script src="/assets/dashboard.js?v={{assetVersion}}" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <div class="topbar">
+      <div class="topbar-nav">
+        <a href="/ui">Litestream Soak</a>
+        <span class="topbar-sep">/</span>
+        <span>Compare runs</span>
+      </div>
+      <div class="topbar-right">
+        <a class="topbar-link" href="/ui/help">Help</a>
+        <a class="topbar-link" href="{{if .APIURL}}{{.APIURL}}{{else}}/api/perf/runs{{end}}">JSON</a>
+        <a class="topbar-link" href="/api/perf/runs">Runs</a>
+      </div>
+    </div>
+
+    <form class="compare-picker" method="get" action="/ui/compare" aria-label="Choose runs to compare">
+      <div class="picker-field">
+        <label for="compare-run-a">Baseline (A)</label>
+        <select id="compare-run-a" name="a">
+          <option value="">Select baseline run…</option>
+          {{if .ActiveOptions}}
+          <optgroup label="Active">
+            {{range .ActiveOptions}}<option value="{{.DeploymentID}}"{{if eq .DeploymentID $.SelectedA}} selected{{end}}>{{.Label}}</option>{{end}}
+          </optgroup>
+          {{end}}
+          {{if .ArchivedOptions}}
+          <optgroup label="Archived">
+            {{range .ArchivedOptions}}<option value="{{.DeploymentID}}"{{if eq .DeploymentID $.SelectedA}} selected{{end}}>{{.Label}}</option>{{end}}
+          </optgroup>
+          {{end}}
+        </select>
+      </div>
+      <div class="picker-field">
+        <label for="compare-run-b">Candidate (B)</label>
+        <select id="compare-run-b" name="b">
+          <option value="">Select candidate run…</option>
+          {{if .ActiveOptions}}
+          <optgroup label="Active">
+            {{range .ActiveOptions}}<option value="{{.DeploymentID}}"{{if eq .DeploymentID $.SelectedB}} selected{{end}}>{{.Label}}</option>{{end}}
+          </optgroup>
+          {{end}}
+          {{if .ArchivedOptions}}
+          <optgroup label="Archived">
+            {{range .ArchivedOptions}}<option value="{{.DeploymentID}}"{{if eq .DeploymentID $.SelectedB}} selected{{end}}>{{.Label}}</option>{{end}}
+          </optgroup>
+          {{end}}
+        </select>
+      </div>
+      {{if .Comparison.Profile}}<input type="hidden" name="profile" value="{{.Comparison.Profile}}">{{end}}
+      <div class="picker-actions">
+        <button class="btn btn-primary" type="submit">Compare</button>
+        {{if .SwapURL}}<a class="btn" href="{{.SwapURL}}">Swap</a>{{end}}
+      </div>
+    </form>
+
+    {{if .BannerWarn}}
+    <div class="attention-stack" aria-label="Comparison notice">
+      <div class="attention-item att-warn" role="status">
+        <span class="attention-icon" aria-hidden="true">!</span>
+        <div class="attention-body"><span class="attention-title">{{.BannerWarn}}</span></div>
+      </div>
+    </div>
+    {{end}}
+
+    <main id="compare-capture">
+      {{if not .Comparison.HasPair}}
+      <div class="panel empty">Select a Baseline (A) and Candidate (B) deployment above, then click Compare.</div>
+      {{else}}
+      <div class="run-strip" aria-label="Runs being compared">
+        <div class="run-id">
+          <span class="run-swatch run-swatch-a" aria-hidden="true"></span>
+          <span class="run-role">A · Baseline</span>
+          <span class="run-ref">{{.Comparison.RunA.Ref}}</span>
+          <a class="mono" href="{{.Comparison.RunA.CommitURL}}" target="_blank" rel="noopener">{{.Comparison.RunA.ShortSHA}}</a>
+          <span class="run-meta">{{.Comparison.RunA.DurationText}}</span>
+          <span class="badge badge-{{.Comparison.RunA.StatusClass}}">{{.Comparison.RunA.StatusLabel}}</span>
+        </div>
+        <span class="run-vs">vs</span>
+        <div class="run-id">
+          <span class="run-swatch run-swatch-b" aria-hidden="true"></span>
+          <span class="run-role">B · Candidate</span>
+          <span class="run-ref">{{.Comparison.RunB.Ref}}</span>
+          <a class="mono" href="{{.Comparison.RunB.CommitURL}}" target="_blank" rel="noopener">{{.Comparison.RunB.ShortSHA}}</a>
+          <span class="run-meta">{{.Comparison.RunB.DurationText}}</span>
+          <span class="badge badge-{{.Comparison.RunB.StatusClass}}">{{.Comparison.RunB.StatusLabel}}</span>
+        </div>
+      </div>
+
+      {{if .Comparison.Caveats}}
+      <div class="attention-stack" aria-label="Comparison caveats">
+        {{range .Comparison.Caveats}}
+        <div class="attention-item att-warn" role="status">
+          <span class="attention-icon" aria-hidden="true">!</span>
+          <div class="attention-body"><span class="attention-title">{{.}}</span></div>
+        </div>
+        {{end}}
+      </div>
+      {{end}}
+
+      {{if .Comparison.ProfileTabs}}
+      <div class="source-tabs" role="navigation" aria-label="Worker profiles">
+        {{range .Comparison.ProfileTabs}}
+          {{if .Unmatched}}
+          <span class="source-tab source-tab-retired" data-tip="{{.Tip}}">{{.Name}}</span>
+          {{else}}
+          <a class="source-tab{{if .Active}} active{{end}}" href="{{.URL}}">{{.Name}}</a>
+          {{end}}
+        {{end}}
+        {{template "info" "Each tab is one worker profile that ran in these soaks. Cards and curves below show the selected profile."}}
+      </div>
+      {{end}}
+
+      {{if .Comparison.SoakCards}}
+      <div class="section-head">
+        <span class="section-title">Soak · {{.Comparison.Profile}} · first {{.Comparison.CommonWindowText}}</span>
+        <span class="panel-note">lower is better · under 5% shows as flat</span>
+      </div>
+      <div class="kpi-band" aria-label="Soak headline deltas">
+        {{range .Comparison.SoakCards}}
+        <div class="kpi">
+          <div class="kpi-label">{{.Label}}{{template "info" .Tooltip}}</div>
+          <div class="kpi-value">{{.ValueB}}{{if .Delta.HasDelta}} <span class="kpi-delta {{.Delta.Direction}}"><span aria-hidden="true">{{.Delta.Arrow}} {{.Delta.Text}}</span><span class="visually-hidden">{{.Delta.SRText}}</span></span>{{end}}</div>
+          <div class="kpi-sub">{{.Sub}}</div>
+        </div>
+        {{end}}
+      </div>
+      {{end}}
+
+      <div id="chart-data" data-chart="{{jsonCompact .Comparison.ChartData}}" hidden></div>
+      {{if .Comparison.Charts}}
+      <div id="curves" class="chart-row chart-row-2" aria-label="Time-aligned soak curves">
+        {{range .Comparison.Charts}}
+        <div class="chart-card">
+          <div class="chart-title">{{.Title}}{{template "info" .Tooltip}}</div>
+          {{if .HasData}}
+          <div class="chart-body chart-body-tall">
+            <canvas id="compare-chart-{{.ID}}" data-compare-chart="{{.ID}}" role="img" aria-label="{{.AriaLabel}}">See the summary table below for {{.Title}} values.</canvas>
+          </div>
+          {{else}}
+          <div class="chart-body chart-body-tall"><div class="chart-empty">No perf history recorded for this metric yet</div></div>
+          {{end}}
+        </div>
+        {{end}}
+      </div>
+      {{else}}
+      <div class="panel empty">No perf history recorded for this run yet</div>
+      {{end}}
+
+      {{if .Comparison.LargeDB}}
+      <div id="large-db" class="section-head">
+        <span class="section-title">{{if eq .Comparison.LargeDB.Profile "gate-large-db"}}Large database restore{{else}}Verification phase breakdown{{end}} · wall clock · {{.Comparison.LargeDB.Profile}}{{if .Comparison.LargeDB.DBSizeText}} · {{.Comparison.LargeDB.DBSizeText}}{{end}}</span>
+        <span class="panel-note">{{.Comparison.LargeDB.Subtitle}}</span>
+      </div>
+      <div class="bench-grid" aria-label="Verification restore wall clock by phase">
+        {{range .Comparison.LargeDB.Cards}}
+        <div class="chart-card bench-card">
+          <div class="bench-head">
+            <div>
+              <div class="bench-title">{{.ScenarioLabel}}</div>
+              <div class="bench-sub">{{.Subtitle}}</div>
+            </div>
+            {{if .Delta.HasDelta}}
+            <div class="bench-speedup{{if eq .Delta.Direction "bad"}} bad{{else if eq .Delta.Direction "flat"}} flat{{end}}">
+              <span aria-hidden="true">{{if eq .Delta.Direction "flat"}}{{.Delta.Arrow}} {{end}}{{.Delta.Text}}</span>
+              <span class="visually-hidden">{{.Delta.SRText}}</span>
+            </div>
+            {{end}}
+          </div>
+          <div class="bench-row">
+            <span class="bench-label"><strong>A</strong> {{$.Comparison.RunA.Ref}}</span>
+            <span class="bench-track"><span class="bench-bar bench-bar-a" style="width:{{printf "%.1f" .WidthA}}%"></span></span>
+            <span class="bench-value">{{.ValueA}}</span>
+          </div>
+          <div class="bench-row">
+            <span class="bench-label"><strong>B</strong> {{$.Comparison.RunB.Ref}}</span>
+            <span class="bench-track"><span class="bench-bar bench-bar-b" style="width:{{printf "%.1f" .WidthB}}%"></span></span>
+            <span class="bench-value">{{.ValueB}}</span>
+          </div>
+        </div>
+        {{end}}
+      </div>
+      {{end}}
+
+      <div id="benchmarks" class="section-head">
+        <span class="section-title">End-to-End Benchmarks</span>
+        <span class="panel-note">{{if .Comparison.BenchProvenanceA}}{{.Comparison.BenchProvenanceA}}{{else if .Comparison.BenchProvenanceB}}{{.Comparison.BenchProvenanceB}}{{else}}same machine and region for both builds{{end}}</span>
+      </div>
+      <div class="kpi-band" aria-label="Benchmark headline deltas">
+        {{range .Comparison.BenchCards}}
+        <div class="kpi">
+          <div class="kpi-label">{{.Label}}{{template "info" .Tooltip}}</div>
+          {{if .ValueMain}}
+          <div class="kpi-value {{.ValueClass}}">{{.ValueMain}}<span class="kpi-unit">{{.ValueUnit}}</span><span class="visually-hidden">{{.Delta.SRText}}</span></div>
+          {{else}}
+          <div class="kpi-value">{{.ValueB}}{{if .Delta.HasDelta}} <span class="kpi-delta {{.Delta.Direction}}"><span aria-hidden="true">{{.Delta.Arrow}} {{.Delta.Text}}</span><span class="visually-hidden">{{.Delta.SRText}}</span></span>{{end}}</div>
+          {{end}}
+          <div class="kpi-sub">{{.Sub}}</div>
+        </div>
+        {{end}}
+        <div class="kpi">
+          <div class="kpi-label">Checks (A)</div>
+          <div class="kpi-value">{{.Comparison.Checks.PassedA}}<span class="kpi-unit">/ {{.Comparison.Checks.TotalA}} passed</span></div>
+          <div class="kpi-sub">{{.Comparison.Checks.FailedA}} failed · {{.Comparison.Checks.AbortedA}} aborted</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Checks (B)</div>
+          <div class="kpi-value">{{.Comparison.Checks.PassedB}}<span class="kpi-unit">/ {{.Comparison.Checks.TotalB}} passed</span></div>
+          <div class="kpi-sub">{{.Comparison.Checks.FailedB}} failed · {{.Comparison.Checks.AbortedB}} aborted</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">DB size at {{.Comparison.CommonWindowText}}</div>
+          {{if .Comparison.DBSize.HasData}}
+          <div class="kpi-value kpi-value-sm">{{.Comparison.DBSize.ValueB}} <span class="kpi-delta flat">{{.Comparison.DBSize.Note}}</span></div>
+          <div class="kpi-sub">A {{.Comparison.DBSize.ValueA}} · B {{.Comparison.DBSize.ValueB}}</div>
+          {{else}}
+          <div class="kpi-value kpi-value-sm">--</div>
+          <div class="kpi-sub">No DB size recorded yet</div>
+          {{end}}
+        </div>
+      </div>
+
+      {{if .Comparison.HasBenchData}}
+      <div class="bench-grid" aria-label="Benchmark results, baseline against candidate">
+        {{range .Comparison.BenchBars}}
+        <div class="chart-card bench-card">
+          <div class="bench-head">
+            <div>
+              <div class="bench-title">{{.ScenarioLabel}}</div>
+              <div class="bench-sub">{{.Subtitle}}</div>
+            </div>
+            {{if .Delta.HasDelta}}
+            <div class="bench-speedup{{if eq .Delta.Direction "bad"}} bad{{else if eq .Delta.Direction "flat"}} flat{{end}}">
+              <span aria-hidden="true">{{if eq .Delta.Direction "flat"}}{{.Delta.Arrow}} {{end}}{{.Delta.Text}}</span>
+              <span class="visually-hidden">{{.Delta.SRText}}</span>
+            </div>
+            {{end}}
+          </div>
+          <div class="bench-row">
+            <span class="bench-label"><strong>A</strong> {{$.Comparison.RunA.Ref}}</span>
+            <span class="bench-track"><span class="bench-bar bench-bar-a" style="width:{{printf "%.1f" .WidthA}}%"></span></span>
+            <span class="bench-value">{{.ValueA}}</span>
+          </div>
+          <div class="bench-row">
+            <span class="bench-label"><strong>B</strong> {{$.Comparison.RunB.Ref}}</span>
+            <span class="bench-track"><span class="bench-bar bench-bar-b" style="width:{{printf "%.1f" .WidthB}}%"></span></span>
+            <span class="bench-value">{{.ValueB}}</span>
+          </div>
+        </div>
+        {{end}}
+      </div>
+      {{else}}
+      <div class="panel empty">No benchmark results recorded for these runs</div>
+      {{end}}
+
+      <details class="section-details" id="compare-table" open>
+        <summary>Summary table · {{len .Comparison.SummaryRows}} metrics</summary>
+        <div class="details-body">
+          <div class="panel table-panel">
+            <table class="worker-table compare-table">
+              <thead>
+                <tr>
+                  <th>Metric</th>
+                  <th>A · {{.Comparison.RunA.Ref}}</th>
+                  <th>B · {{.Comparison.RunB.Ref}}</th>
+                  <th>Change</th>
+                </tr>
+              </thead>
+              <tbody>
+                {{range .Comparison.SummaryRows}}
+                <tr>
+                  <td><span class="worker-name">{{.Metric}}</span><div class="worker-sub">{{.Profile}}</div></td>
+                  <td data-label="Baseline">{{.ValueA}}</td>
+                  <td data-label="Candidate">{{.ValueB}}</td>
+                  <td data-label="Change">
+                    {{if .Delta.HasDelta}}
+                    <span class="kpi-delta {{.Delta.Direction}}">
+                      <span aria-hidden="true">{{.Delta.Arrow}} {{.Delta.Text}}</span>
+                      <span class="visually-hidden">{{.Delta.SRText}}</span>
+                    </span>
+                    {{else}}--{{end}}
+                  </td>
+                </tr>
+                {{end}}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </details>
+
+      <div class="footer">
+        <div class="compare-footer-actions">
+          <button type="button" class="btn btn-sm" data-copy="{{.Comparison.CopyMarkdown}}">Copy summary</button>
+          <a class="btn btn-sm" href="{{.APIURL}}">JSON</a>
+        </div>
+        Generated {{formatTime .Comparison.GeneratedAt}} · {{.Comparison.BucketMinutes}} minute buckets
+      </div>
+      {{end}}
+    </main>
+  </div>
+</body>
+</html>
+{{end}}

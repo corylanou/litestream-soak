@@ -145,6 +145,19 @@ CREATE TABLE IF NOT EXISTS volume_gc_attempts (
     request_accepted BOOLEAN NOT NULL DEFAULT FALSE
 );
 
+CREATE TABLE IF NOT EXISTS perf_bench_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    deployment_id INTEGER NOT NULL,
+    scenario TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    value REAL NOT NULL,
+    variant TEXT NOT NULL DEFAULT '',
+    provenance TEXT NOT NULL DEFAULT '',
+    recorded_at DATETIME NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(deployment_id, scenario, metric, variant)
+);
+CREATE INDEX IF NOT EXISTS idx_perf_bench_deployment ON perf_bench_results(deployment_id);
+
 DROP INDEX IF EXISTS idx_verifications_worker;
 CREATE INDEX IF NOT EXISTS idx_verifications_worker_started ON verifications(worker_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_verifications_worker_failed_started ON verifications(worker_id, passed, status, started_at DESC);

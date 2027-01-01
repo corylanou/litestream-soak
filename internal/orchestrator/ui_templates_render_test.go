@@ -18,6 +18,7 @@ func TestUITemplatesRenderSmoke(t *testing.T) {
 		{"home_body", homePageData{}},
 		{"worker", workerPageData{Incident: &IncidentBundle{}}},
 		{"help", helpPageData{}},
+		{"compare", perfComparePageData{}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
