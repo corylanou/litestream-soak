@@ -70,8 +70,13 @@ func TestDashboardCSSMobileA11y(t *testing.T) {
 		".worker-table td[data-label]::before",
 		".worker-table tr[hidden] { display: none; }",
 		"--series-a",
-		".bench-bar",
-		".chart-row-2",
+		"--series-b",
+		".picker2",
+		".chart2-grid",
+		".hl-grid",
+		".bar-row",
+		"@media (max-width: 960px)",
+		"@media (max-width: 640px)",
 	} {
 		if !strings.Contains(css, want) {
 			t.Fatalf("dashboard.css missing %q", want)

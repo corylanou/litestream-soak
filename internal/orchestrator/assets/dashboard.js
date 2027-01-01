@@ -18,8 +18,8 @@
     amber: css.getPropertyValue("--amber").trim() || "#d29922",
     red: css.getPropertyValue("--red").trim() || "#f85149",
     blue: css.getPropertyValue("--blue").trim() || "#58a6ff",
-    seriesA: css.getPropertyValue("--series-a").trim() || "#4493f8",
-    seriesB: css.getPropertyValue("--series-b").trim() || "#c48a14"
+    seriesA: css.getPropertyValue("--series-a").trim() || "#d1608f",
+    seriesB: css.getPropertyValue("--series-b").trim() || "#4493f8"
   };
 
   function absoluteURL(path) {
@@ -190,78 +190,145 @@
     initCompareCharts(data);
   }
 
-  function formatCompareValue(v, unit) {
-    if (v == null) return "";
-    if (unit === "pct") return (Math.round(v * 10) / 10) + "%";
-    if (unit === "mb") return Math.round(v) + " MB";
-    if (unit === "ms") return durationLabel(v);
-    return String(v);
-  }
-
   function initCompareCharts(data) {
     if (!data || !data.compare || !data.compare.charts) return;
-    var canvases = document.querySelectorAll("canvas[data-compare-chart]");
-    canvases.forEach(function (canvas) {
-      var id = canvas.getAttribute("data-compare-chart");
-      var spec = data.compare.charts[id];
-      if (!spec || !spec.series || !spec.series.length) return;
-      var opts = baseOptions();
-      opts.parsing = false;
-      opts.plugins.legend = {
-        display: true,
-        labels: {
-          color: theme.text,
-          boxWidth: 18,
-          boxHeight: 0,
-          font: { size: 11 }
-        }
-      };
-      opts.scales.x = {
-        type: "linear",
-        min: 0,
-        ticks: {
-          color: theme.faint,
-          font: { size: 10 },
-          maxRotation: 0,
-          maxTicksLimit: 8,
-          callback: function (v) { return v + "h"; }
-        },
-        grid: { display: false }
-      };
-      if (data.compare.max_hours && data.compare.max_hours > 0) {
-        opts.scales.x.max = data.compare.max_hours;
+    var cmp = data.compare;
+    var tok = function (n, fb) { return css.getPropertyValue(n).trim() || fb; };
+    var colA = tok("--series-a", "#d1608f");
+    var colB = tok("--series-b", "#4493f8");
+    var surface = tok("--surface", "#161b22");
+    var surfaceRaised = tok("--surface-raised", "#1c2129");
+    var border = tok("--border", "#30363d");
+    var borderSubtle = tok("--border-subtle", "#21262d");
+    var muted = tok("--muted", "#8b949e");
+    var faint = tok("--faint", "#767d86");
+    var textCol = tok("--text", "#e6edf3");
+
+    var units = {
+      "%": function (v) { return Number(v).toFixed(1) + "%"; },
+      "MB": function (v) { return Math.round(v) + " MB"; },
+      "s": function (v) { return Number(v).toFixed(1) + " s"; }
+    };
+    var crosshair = {
+      id: "crosshair",
+      afterDatasetsDraw: function (chart) {
+        var active = chart.tooltip && chart.tooltip.getActiveElements();
+        if (!active || !active.length) return;
+        var x = active[0].element.x;
+        var area = chart.chartArea;
+        var ctx = chart.ctx;
+        ctx.save();
+        ctx.strokeStyle = border;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x, area.top);
+        ctx.lineTo(x, area.bottom);
+        ctx.stroke();
+        ctx.restore();
       }
-      opts.scales.y.beginAtZero = true;
-      opts.scales.y.ticks.maxTicksLimit = 5;
-      opts.scales.y.ticks.callback = function (v) { return formatCompareValue(v, spec.unit); };
-      opts.plugins.tooltip.backgroundColor = "#1c2129";
-      opts.plugins.tooltip.borderColor = "#30363d";
-      opts.plugins.tooltip.borderWidth = 1;
-      opts.plugins.tooltip.callbacks = {
-        title: function (items) {
-          if (!items.length) return "";
-          return "elapsed " + Number(items[0].parsed.x).toFixed(2) + "h";
-        },
-        label: function (ctx) {
-          return ctx.dataset.label + ": " + formatCompareValue(ctx.parsed.y, spec.unit);
-        }
+    };
+    function ds(label, points, color) {
+      return {
+        label: label,
+        data: points || [],
+        borderColor: color,
+        backgroundColor: color,
+        borderWidth: 2,
+        pointRadius: 0,
+        pointHoverRadius: 4,
+        pointHoverBorderColor: surface,
+        pointHoverBorderWidth: 2,
+        spanGaps: true,
+        tension: 0.25
       };
-      var datasets = spec.series.map(function (s) {
-        var color = s.run === "b" ? theme.seriesB : theme.seriesA;
-        var ds = lineDataset(
-          s.label,
-          (s.points || []).map(function (pt) { return { x: pt[0], y: pt[1] }; }),
-          color,
-          !!s.dashed
-        );
-        ds.borderWidth = 2;
-        return ds;
-      });
+    }
+
+    var maxH = cmp.hours || 1;
+    var step = maxH <= 6 ? 1 : maxH <= 18 ? 3 : maxH <= 36 ? 6 : 12;
+
+    document.querySelectorAll("canvas[data-compare-chart]").forEach(function (canvas) {
+      var id = canvas.getAttribute("data-compare-chart");
+      var spec = cmp.charts[id];
+      if (!spec) return;
+      var unitFn = units[spec.unit] || String;
       charts.push(new Chart(canvas, {
         type: "line",
-        data: { datasets: datasets },
-        options: opts
+        data: {
+          datasets: [
+            ds(cmp.a, spec.a, colA),
+            ds(cmp.b, spec.b, colB)
+          ]
+        },
+        plugins: [crosshair],
+        options: {
+          animation: false,
+          responsive: true,
+          maintainAspectRatio: false,
+          parsing: false,
+          interaction: { mode: "index", intersect: false },
+          layout: { padding: { top: 8, right: 8 } },
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              backgroundColor: surfaceRaised,
+              borderColor: border,
+              borderWidth: 1,
+              titleColor: muted,
+              bodyColor: textCol,
+              padding: 10,
+              boxWidth: 8,
+              boxHeight: 8,
+              usePointStyle: false,
+              callbacks: {
+                title: function (items) {
+                  if (!items.length) return "";
+                  return Number(items[0].parsed.x).toFixed(2).replace(/\.?0+$/, "") + " h into the soak";
+                },
+                label: function (item) {
+                  return " " + item.dataset.label + "  " + unitFn(item.parsed.y);
+                }
+              }
+            }
+          },
+          scales: {
+            x: {
+              type: "linear",
+              min: 0,
+              max: maxH,
+              border: { display: false },
+              grid: { display: false },
+              ticks: {
+                color: faint,
+                stepSize: step,
+                font: { size: 12 },
+                callback: function (v) { return v === 0 ? "start" : v + " h"; }
+              }
+            },
+            y: {
+              beginAtZero: true,
+              border: { display: false },
+              grid: { color: borderSubtle },
+              ticks: {
+                color: faint,
+                maxTicksLimit: 5,
+                font: { size: 12 },
+                padding: 8,
+                callback: function (v) { return spec.unit === "%" ? v + "%" : v + " " + spec.unit; }
+              }
+            }
+          }
+        }
       }));
+    });
+  }
+
+  function bindComparePicker() {
+    document.querySelectorAll(".picker2 select").forEach(function (select) {
+      select.addEventListener("change", function () {
+        if (select.form && select.form.dataset.preview !== "true") {
+          select.form.submit();
+        }
+      });
     });
   }
 
@@ -628,6 +695,7 @@
   document.addEventListener("DOMContentLoaded", function () {
     bindTooltips();
     bindGlobalInteractions();
+    bindComparePicker();
     initCharts();
     if (document.getElementById("home-live-root")) startCountdown();
   });
