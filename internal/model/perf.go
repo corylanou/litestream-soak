@@ -236,12 +236,6 @@ func (d *DB) ListPerfPoints(deploymentID int, profile string) ([]PerfPoint, erro
 	}
 	profile = strings.TrimSpace(profile)
 
-	window := EvidenceWindow{
-		DeploymentID: run.DeploymentID,
-		Start:        run.StartedAt,
-		End:          run.EndedAt,
-	}
-
 	// Map worker_id -> profile_name as fallback for older/unpopulated identity fields.
 	workerProfiles := make(map[string]string)
 	wrows, err := d.query(`SELECT id, profile_name FROM workers WHERE source = ?`, run.Source)
@@ -267,7 +261,8 @@ func (d *DB) ListPerfPoints(deploymentID int, profile string) ([]PerfPoint, erro
 
 	var points []PerfPoint
 
-	// 1. Project runtime heartbeat samples (CPU %, RSS, Heap, Sync age, DB size).
+	// 1. Project runtime heartbeat samples (CPU %, RSS, Heap, Sync age, DB size)
+	// directly via the composite (source, deployment_id) index.
 	type prevCPU struct {
 		pid         int
 		startTicks  string
@@ -277,27 +272,44 @@ func (d *DB) ListPerfPoints(deploymentID int, profile string) ([]PerfPoint, erro
 	}
 	lastCPUByWorker := make(map[string]prevCPU)
 
-	err = d.EachRuntimeEvidenceCompact(run.Source, run.DeploymentID, []EvidenceWindow{window}, func(e RuntimeEvidence) error {
-		if !e.Attributed || (e.Kind != "" && e.Kind != "heartbeat") {
-			return nil
+	rtRows, err := d.query(`
+		SELECT identity_json, runtime_json, received_at
+		FROM evidence_runtime
+		WHERE source = ? AND deployment_id = ? AND attributed = 1 AND (kind = '' OR kind = 'heartbeat')
+		ORDER BY id ASC
+	`, run.Source, run.DeploymentID)
+	if err != nil {
+		return nil, err
+	}
+	for rtRows.Next() {
+		var identityRaw string
+		var runtimeRaw []byte
+		var receivedAt time.Time
+		if err := rtRows.Scan(&identityRaw, &runtimeRaw, &receivedAt); err != nil {
+			_ = rtRows.Close()
+			return nil, err
 		}
-		if e.Run.DeploymentID != 0 && e.Run.DeploymentID != run.DeploymentID {
-			return nil
+		var ident reporting.WorkerIdentity
+		if identityRaw != "" {
+			_ = json.Unmarshal([]byte(identityRaw), &ident)
 		}
-		p := resolveProfile(e.Run, "")
+		if ident.DeploymentID != 0 && ident.DeploymentID != run.DeploymentID {
+			continue
+		}
+		p := resolveProfile(ident, "")
 		if profile != "" && p != profile {
-			return nil
+			continue
 		}
 		if p == "" {
-			return nil
+			continue
 		}
 
 		var rt reporting.RuntimePayload
-		if err := json.Unmarshal(e.RuntimeJSON, &rt); err != nil {
-			return nil
+		if err := json.Unmarshal(runtimeRaw, &rt); err != nil {
+			continue
 		}
 
-		sampleAt := e.ReceivedAt.UTC()
+		sampleAt := receivedAt.UTC()
 		if !rt.SnapshotCollectedAt.IsZero() {
 			sampleAt = rt.SnapshotCollectedAt.UTC()
 		}
@@ -310,7 +322,7 @@ func (d *DB) ListPerfPoints(deploymentID int, profile string) ([]PerfPoint, erro
 
 		// Derive CPU % from uninterrupted process CPU deltas (dropping process-reset intervals).
 		if rt.LitestreamCPUSecondsTotal > 0 {
-			wkey := e.Run.WorkerID
+			wkey := ident.WorkerID
 			if wkey == "" {
 				wkey = p
 			}
@@ -374,13 +386,15 @@ func (d *DB) ListPerfPoints(deploymentID int, profile string) ([]PerfPoint, erro
 		if pt.CPUPct != nil || pt.RSSMB != nil || pt.HeapMB != nil || pt.SyncP50MS != nil || pt.DBSizeMB != nil {
 			points = append(points, pt)
 		}
-		return nil
-	})
-	if err != nil {
+	}
+	if err := rtRows.Err(); err != nil {
+		_ = rtRows.Close()
 		return nil, err
 	}
+	_ = rtRows.Close()
 
-	// 2. Extract named verification phase durations from verification_passed events (deduped by worker + started_at).
+	// 2. Extract named verification phase durations directly from verification_passed events
+	// using the evidence_event_window index (no blob expansion needed).
 	type verKey struct {
 		workerID  string
 		startedAt int64
@@ -393,22 +407,36 @@ func (d *DB) ListPerfPoints(deploymentID int, profile string) ([]PerfPoint, erro
 		hasSteps         bool
 	}
 	phasesByVer := make(map[verKey]verPhases)
-	events, err := d.ListEvidenceEvents(run.Source, window)
+	evQuery := `
+		SELECT COALESCE(worker_id, ''), COALESCE(details, '')
+		FROM evidence_events
+		WHERE evidence_source = ? AND event_type = 'verification_passed' AND julianday(created_at) >= julianday(?)`
+	evArgs := []any{run.Source, run.StartedAt.UTC()}
+	if run.EndedAt != nil {
+		evQuery += ` AND julianday(created_at) <= julianday(?)`
+		evArgs = append(evArgs, run.EndedAt.UTC())
+	}
+	evRows, err := d.query(evQuery, evArgs...)
 	if err != nil {
 		return nil, err
 	}
-	for _, ev := range events {
-		if ev.EventType != "verification_passed" || ev.Details == "" {
+	for evRows.Next() {
+		var workerID, details string
+		if err := evRows.Scan(&workerID, &details); err != nil {
+			_ = evRows.Close()
+			return nil, err
+		}
+		if details == "" {
 			continue
 		}
 		var payload reporting.VerificationPayload
-		if err := json.Unmarshal([]byte(ev.Details), &payload); err != nil {
+		if err := json.Unmarshal([]byte(details), &payload); err != nil {
 			continue
 		}
 		if payload.DeploymentID != 0 && payload.DeploymentID != run.DeploymentID {
 			continue
 		}
-		k := verKey{workerID: ev.WorkerID, startedAt: payload.StartedAt.UTC().UnixNano()}
+		k := verKey{workerID: workerID, startedAt: payload.StartedAt.UTC().UnixNano()}
 		if _, exists := phasesByVer[k]; exists {
 			continue
 		}
@@ -445,47 +473,69 @@ func (d *DB) ListPerfPoints(deploymentID int, profile string) ([]PerfPoint, erro
 			phasesByVer[k] = vp
 		}
 	}
+	if err := evRows.Err(); err != nil {
+		_ = evRows.Close()
+		return nil, err
+	}
+	_ = evRows.Close()
 
-	// 3. Project verification pass/fail/abort counts and restore phase durations.
-	verifs, err := d.ListEvidenceVerifications(run.Source, window)
+	// 3. Project verification pass/fail/abort counts and restore phase durations directly
+	// via evidence_verification_window (without expanding runtime snapshots).
+	verQuery := `
+		SELECT COALESCE(worker_id, ''), started_at, completed_at, COALESCE(status, ''), COALESCE(check_type, ''),
+		       COALESCE(passed, 0), COALESCE(duration_ms, 0), COALESCE(run_identity_json, ''), COALESCE(evidence_profile, '')
+		FROM evidence_verifications
+		WHERE evidence_source = ? AND ` + verificationDeployment + ` = ? AND attributed = 1`
+	verArgs := []any{run.Source, run.DeploymentID}
+	verRows, err := d.query(verQuery, verArgs...)
 	if err != nil {
 		return nil, err
 	}
 	seenVer := make(map[verKey]struct{})
-	for _, v := range verifs {
-		if !v.Attributed {
+	for verRows.Next() {
+		var workerID, status, checkType, identRaw, evProfile string
+		var startedAt time.Time
+		var completedAt sql.NullTime
+		var passed bool
+		var durationMS int64
+		if err := verRows.Scan(&workerID, &startedAt, &completedAt, &status, &checkType, &passed, &durationMS, &identRaw, &evProfile); err != nil {
+			_ = verRows.Close()
+			return nil, err
+		}
+		var ident reporting.WorkerIdentity
+		if identRaw != "" {
+			_ = json.Unmarshal([]byte(identRaw), &ident)
+		}
+		if ident.DeploymentID != 0 && ident.DeploymentID != run.DeploymentID {
 			continue
 		}
-		if v.Run.DeploymentID != 0 && v.Run.DeploymentID != run.DeploymentID {
-			continue
-		}
-		p := resolveProfile(v.Run, "")
+		p := resolveProfile(ident, evProfile)
 		if profile != "" && p != profile {
 			continue
 		}
 		if p == "" {
 			continue
 		}
-		k := verKey{workerID: v.WorkerID, startedAt: v.StartedAt.UTC().UnixNano()}
+		k := verKey{workerID: workerID, startedAt: startedAt.UTC().UnixNano()}
 		if _, dup := seenVer[k]; dup {
 			continue
 		}
 		seenVer[k] = struct{}{}
 
-		at := v.StartedAt.UTC()
-		if v.CompletedAt != nil && !v.CompletedAt.IsZero() {
-			at = v.CompletedAt.UTC()
+		at := startedAt.UTC()
+		if completedAt.Valid && !completedAt.Time.IsZero() {
+			at = completedAt.Time.UTC()
 		}
 		pt := PerfPoint{
 			DeploymentID: run.DeploymentID,
 			Profile:      p,
 			At:           at,
 		}
-		switch strings.ToLower(strings.TrimSpace(v.Status)) {
+		switch strings.ToLower(strings.TrimSpace(status)) {
 		case "passed":
 			pt.ChecksPassed = 1
-			if v.DurationMS > 0 && !strings.EqualFold(v.CheckType, "coverage") {
-				pt.VerifyTotalMS = floatPtr(float64(v.DurationMS))
+			if durationMS > 0 && !strings.EqualFold(checkType, "coverage") {
+				pt.VerifyTotalMS = floatPtr(float64(durationMS))
 			}
 			// Prefer extracted named "restore" (or manydb "restore_validate") phase duration.
 			if vp, ok := phasesByVer[k]; ok {
@@ -500,8 +550,8 @@ func (d *DB) ListPerfPoints(deploymentID int, profile string) ([]PerfPoint, erro
 				if vp.compareMS > 0 {
 					pt.CompareMS = floatPtr(vp.compareMS)
 				}
-			} else if v.DurationMS > 0 && !strings.EqualFold(v.CheckType, "coverage") {
-				ms := float64(v.DurationMS)
+			} else if durationMS > 0 && !strings.EqualFold(checkType, "coverage") {
+				ms := float64(durationMS)
 				pt.RestoreP50MS = floatPtr(ms)
 				pt.RestoreP95MS = floatPtr(ms)
 			}
@@ -512,7 +562,7 @@ func (d *DB) ListPerfPoints(deploymentID int, profile string) ([]PerfPoint, erro
 		case "pending":
 			continue
 		default:
-			if v.Passed {
+			if passed {
 				pt.ChecksPassed = 1
 			} else {
 				pt.ChecksFailed = 1
@@ -520,6 +570,11 @@ func (d *DB) ListPerfPoints(deploymentID int, profile string) ([]PerfPoint, erro
 		}
 		points = append(points, pt)
 	}
+	if err := verRows.Err(); err != nil {
+		_ = verRows.Close()
+		return nil, err
+	}
+	_ = verRows.Close()
 
 	slices.SortFunc(points, func(a, b PerfPoint) int {
 		if a.At.Before(b.At) {
