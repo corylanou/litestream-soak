@@ -158,6 +158,42 @@ CREATE TABLE IF NOT EXISTS perf_bench_results (
 );
 CREATE INDEX IF NOT EXISTS idx_perf_bench_deployment ON perf_bench_results(deployment_id);
 
+CREATE TABLE IF NOT EXISTS perf_buckets (
+    deployment_id INTEGER NOT NULL,
+    profile TEXT NOT NULL,
+    bucket_unix INTEGER NOT NULL,
+    cpu_sum REAL NOT NULL DEFAULT 0,
+    cpu_count INTEGER NOT NULL DEFAULT 0,
+    rss_max_mb REAL NOT NULL DEFAULT 0,
+    heap_max_mb REAL NOT NULL DEFAULT 0,
+    sync_p50_sum_ms REAL NOT NULL DEFAULT 0,
+    sync_p50_count INTEGER NOT NULL DEFAULT 0,
+    sync_p95_sum_ms REAL NOT NULL DEFAULT 0,
+    sync_p95_count INTEGER NOT NULL DEFAULT 0,
+    restore_sum_ms REAL NOT NULL DEFAULT 0,
+    restore_max_ms REAL NOT NULL DEFAULT 0,
+    restore_count INTEGER NOT NULL DEFAULT 0,
+    restore_step_kind TEXT NOT NULL DEFAULT '',
+    integrity_sum_ms REAL NOT NULL DEFAULT 0,
+    integrity_count INTEGER NOT NULL DEFAULT 0,
+    compare_sum_ms REAL NOT NULL DEFAULT 0,
+    compare_count INTEGER NOT NULL DEFAULT 0,
+    verify_total_sum_ms REAL NOT NULL DEFAULT 0,
+    verify_total_count INTEGER NOT NULL DEFAULT 0,
+    db_size_max_mb REAL NOT NULL DEFAULT 0,
+    checks_passed INTEGER NOT NULL DEFAULT 0,
+    checks_failed INTEGER NOT NULL DEFAULT 0,
+    checks_aborted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (deployment_id, profile, bucket_unix)
+);
+CREATE INDEX IF NOT EXISTS idx_perf_buckets_dep ON perf_buckets(deployment_id, profile);
+
+CREATE TABLE IF NOT EXISTS perf_backfill_state (
+    deployment_id INTEGER PRIMARY KEY,
+    complete BOOLEAN NOT NULL DEFAULT 0,
+    updated_at DATETIME NOT NULL DEFAULT (datetime('now'))
+);
+
 DROP INDEX IF EXISTS idx_verifications_worker;
 CREATE INDEX IF NOT EXISTS idx_verifications_worker_started ON verifications(worker_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_verifications_worker_failed_started ON verifications(worker_id, passed, status, started_at DESC);
@@ -181,8 +217,11 @@ CREATE INDEX IF NOT EXISTS idx_volume_gc_attempts_app_retry ON volume_gc_attempt
 `
 
 type DB struct {
-	readContext   context.Context
-	workerReports sync.Map
+	readContext    context.Context
+	workerReports  sync.Map
+	perfCPUState   sync.Map
+	perfBackfillMu sync.Map
+	perfBackfilled sync.Map
 	// writer serializes all mutations through a single SQLite connection
 	// (SQLite allows only one writer at a time). reader is a separate WAL
 	// connection pool sized for concurrency so dashboard/list reads are not

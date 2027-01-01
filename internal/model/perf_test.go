@@ -170,25 +170,85 @@ func TestListPerfPointsProjectsEvidenceAndRestoreStep(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListPerfPoints: %v", err)
 	}
-	if len(pts) != 4 {
-		t.Fatalf("len(pts) = %d, want 4", len(pts))
+	if len(pts) != 2 {
+		t.Fatalf("len(pts) = %d, want 2 five-minute buckets", len(pts))
 	}
-	// Point 1 (rt2): CPU % = 2.5, RSS = 72 MB, Sync p50 = 200ms
-	if pts[1].CPUPct == nil || math.Abs(*pts[1].CPUPct-2.5) > 0.01 {
-		t.Fatalf("pts[1].CPUPct = %v, want 2.5", pts[1].CPUPct)
+	// Bucket 0 (rt1+rt2+rt3): CPU % = 2.5 (rt3 PID reset dropped), max RSS = 72 MB, avg Sync p50 = 225ms
+	if pts[0].CPUPct == nil || math.Abs(*pts[0].CPUPct-2.5) > 0.01 {
+		t.Fatalf("pts[0].CPUPct = %v, want 2.5", pts[0].CPUPct)
 	}
-	if pts[1].RSSMB == nil || math.Abs(*pts[1].RSSMB-72.0) > 0.01 {
-		t.Fatalf("pts[1].RSSMB = %v, want 72.0", pts[1].RSSMB)
+	if pts[0].RSSMB == nil || math.Abs(*pts[0].RSSMB-72.0) > 0.01 {
+		t.Fatalf("pts[0].RSSMB = %v, want 72.0", pts[0].RSSMB)
 	}
-	if pts[1].SyncP50MS == nil || math.Abs(*pts[1].SyncP50MS-200.0) > 0.01 {
-		t.Fatalf("pts[1].SyncP50MS = %v, want 200.0", pts[1].SyncP50MS)
+	if pts[0].SyncP50MS == nil || math.Abs(*pts[0].SyncP50MS-225.0) > 0.01 {
+		t.Fatalf("pts[0].SyncP50MS = %v, want 225.0", pts[0].SyncP50MS)
 	}
-	// Point 2 (rt3 after restart): CPU % must be nil (reset interval dropped)
-	if pts[2].CPUPct != nil {
-		t.Fatalf("pts[2].CPUPct = %v, want nil after PID change", *pts[2].CPUPct)
+	// Bucket 1 (verification): must extract named "restore" step = 1234ms, not total 5000ms
+	if pts[1].ChecksPassed != 1 || pts[1].RestoreP50MS == nil || *pts[1].RestoreP50MS != 1234.0 {
+		t.Fatalf("pts[1] = %+v, want ChecksPassed=1 RestoreP50MS=1234", pts[1])
 	}
-	// Point 3 (verification): must extract named "restore" step = 1234ms, not total 5000ms
-	if pts[3].ChecksPassed != 1 || pts[3].RestoreP50MS == nil || *pts[3].RestoreP50MS != 1234.0 {
-		t.Fatalf("pts[3] = %+v, want ChecksPassed=1 RestoreP50MS=1234", pts[3])
+	if pts[1].IntegrityCheckMS == nil || *pts[1].IntegrityCheckMS != 3366.0 {
+		t.Fatalf("pts[1].IntegrityCheckMS = %v, want 3366", pts[1].IntegrityCheckMS)
+	}
+	if pts[1].VerifyTotalMS == nil || *pts[1].VerifyTotalMS != 5000.0 {
+		t.Fatalf("pts[1].VerifyTotalMS = %v, want 5000", pts[1].VerifyTotalMS)
+	}
+
+	// Subsequent reads must be served from materialized perf_buckets even if raw evidence_runtime is deleted.
+	if _, err := db.writer.Exec(`DELETE FROM evidence_runtime WHERE deployment_id = ?`, depID); err != nil {
+		t.Fatalf("delete raw evidence_runtime: %v", err)
+	}
+	cachedPts, err := db.ListPerfPoints(depID, "gate-remote")
+	if err != nil {
+		t.Fatalf("ListPerfPoints (from perf_buckets): %v", err)
+	}
+	if len(cachedPts) != 2 {
+		t.Fatalf("cached len(pts) = %d, want 2 after deleting raw evidence_runtime", len(cachedPts))
+	}
+
+	// Incremental RecordPerfHeartbeat and RecordPerfVerification must update perf_buckets directly.
+	liveTime := baseTime.Add(15 * time.Minute)
+	db.RecordPerfHeartbeat(ident, reporting.RuntimePayload{
+		SnapshotCollectedAt:      liveTime,
+		LitestreamRSSBytes:       96 * 1024 * 1024,
+		LitestreamHeapInuseBytes: 28 * 1024 * 1024,
+		LastSyncAgeP50Seconds:    0.18,
+		LastSyncAgeP95Seconds:    0.31,
+		DBTotalSizeBytes:         140 * 1024 * 1024,
+	})
+	db.RecordPerfVerification(reporting.VerificationPayload{
+		WorkerIdentity: ident,
+		StartedAt:      liveTime,
+		CompletedAt:    liveTime.Add(2 * time.Second),
+		Status:         "passed",
+		CheckType:      "integrity",
+		Passed:         true,
+		DurationMS:     2000,
+		Steps: []reporting.VerificationStep{
+			{Name: "restore", Status: "passed", DurationMS: 610},
+			{Name: "integrity_check", Status: "passed", DurationMS: 450},
+			{Name: "compare", Status: "passed", DurationMS: 520},
+		},
+	})
+	livePts, err := db.ListPerfPoints(depID, "gate-remote")
+	if err != nil {
+		t.Fatalf("ListPerfPoints after live ingest: %v", err)
+	}
+	foundLive := false
+	for _, pt := range livePts {
+		if pt.RestoreP50MS != nil && *pt.RestoreP50MS == 610 && pt.IntegrityCheckMS != nil && *pt.IntegrityCheckMS == 450 && pt.CompareMS != nil && *pt.CompareMS == 520 {
+			foundLive = true
+		}
+	}
+	if !foundLive {
+		t.Fatalf("incremental RecordPerfVerification point not found in perf_buckets: %+v", livePts)
+	}
+
+	runs, err := db.ListPerfRuns(10)
+	if err != nil {
+		t.Fatalf("ListPerfRuns: %v", err)
+	}
+	if len(runs) != 1 || runs[0].DeploymentID != depID || len(runs[0].Profiles) == 0 || runs[0].Profiles[0] != "gate-remote" {
+		t.Fatalf("ListPerfRuns = %+v, want dep #%d with profile gate-remote", runs, depID)
 	}
 }

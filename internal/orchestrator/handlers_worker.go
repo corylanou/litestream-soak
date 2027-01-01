@@ -67,6 +67,9 @@ func (a *API) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		respondError(w, r, http.StatusInternalServerError, err, "failed to preserve runtime evidence")
 		return
 	}
+	if attributed {
+		a.db.RecordPerfHeartbeat(payload.WorkerIdentity, payload.RuntimePayload)
+	}
 	if quarantined {
 		details, err := json.Marshal(payload)
 		if err == nil {
@@ -207,6 +210,9 @@ func (a *API) handleVerification(w http.ResponseWriter, r *http.Request) {
 	if err := a.db.RecordVerification(verification); err != nil {
 		respondError(w, r, http.StatusInternalServerError, err, "failed to record verification")
 		return
+	}
+	if attributed {
+		a.db.RecordPerfVerification(payload)
 	}
 	if !quarantined && !aborted && !pending && !environmental {
 		shouldUpdateState := true
