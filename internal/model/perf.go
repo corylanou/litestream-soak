@@ -241,18 +241,13 @@ func (d *DB) ListPerfRuns(limit int) ([]PerfRun, error) {
 		limit = 50
 	}
 
-	// 1. Fetch deployments + next deployment start time for the same source in a single query.
+	// 1. Fetch deployments ordered newest-first; track the immediately newer deployment's
+	// started_at per source in Go so SQLite's DATETIME column type is preserved cleanly.
 	rows, err := d.query(`
-		WITH ordered AS (
-			SELECT id, source, litestream_sha, git_sha, started_at, completed_at,
-			       LEAD(started_at) OVER (PARTITION BY source ORDER BY started_at ASC, id ASC) AS next_started_at
-			FROM deployments
-		)
-		SELECT id, source, litestream_sha, git_sha, started_at, completed_at, next_started_at
-		FROM ordered
+		SELECT id, source, litestream_sha, git_sha, started_at, completed_at
+		FROM deployments
 		ORDER BY started_at DESC, id DESC
-		LIMIT ?
-	`, limit)
+	`)
 	if err != nil {
 		return nil, err
 	}
@@ -261,9 +256,10 @@ func (d *DB) ListPerfRuns(limit int) ([]PerfRun, error) {
 	type rawRun struct {
 		run           PerfRun
 		completedAt   sql.NullTime
-		nextStartedAt sql.NullTime
+		nextStartedAt *time.Time
 	}
 	var rawRuns []rawRun
+	newerStartBySource := make(map[string]time.Time)
 	for rows.Next() {
 		var rr rawRun
 		if err := rows.Scan(
@@ -273,11 +269,17 @@ func (d *DB) ListPerfRuns(limit int) ([]PerfRun, error) {
 			&rr.run.GitSHA,
 			&rr.run.StartedAt,
 			&rr.completedAt,
-			&rr.nextStartedAt,
 		); err != nil {
 			return nil, err
 		}
-		rawRuns = append(rawRuns, rr)
+		if nextStart, ok := newerStartBySource[rr.run.Source]; ok {
+			t := nextStart
+			rr.nextStartedAt = &t
+		}
+		newerStartBySource[rr.run.Source] = rr.run.StartedAt.UTC()
+		if len(rawRuns) < limit {
+			rawRuns = append(rawRuns, rr)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -393,8 +395,8 @@ func (d *DB) ListPerfRuns(limit int) ([]PerfRun, error) {
 	runs := make([]PerfRun, 0, len(rawRuns))
 	for _, rr := range rawRuns {
 		r := rr.run
-		if rr.nextStartedAt.Valid {
-			t := rr.nextStartedAt.Time.UTC()
+		if rr.nextStartedAt != nil {
+			t := *rr.nextStartedAt
 			r.EndedAt = &t
 		}
 		if gm, ok := gatesBySource[r.Source]; ok {

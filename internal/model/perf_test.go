@@ -244,11 +244,34 @@ func TestListPerfPointsProjectsEvidenceAndRestoreStep(t *testing.T) {
 		t.Fatalf("incremental RecordPerfVerification point not found in perf_buckets: %+v", livePts)
 	}
 
+	// Add a second deployment on the same source to exercise next-deployment EndedAt resolution.
+	depID2, err := db.CreateDeployment(&Deployment{
+		Source:        source,
+		GitSHA:        "soaksha2",
+		LitestreamSHA: "dd363f050aad4e6c901e16a5d2f6c8790ec093da",
+		ImageRef:      "img:2",
+		WorkloadSHA:   "ae88b164",
+		Status:        "ready",
+		StartedAt:     baseTime.Add(2 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("CreateDeployment 2: %v", err)
+	}
+	if _, err := db.writer.Exec(`UPDATE deployments SET started_at = ? WHERE id = ?`, baseTime.Add(2*time.Hour), depID2); err != nil {
+		t.Fatalf("update started_at 2: %v", err)
+	}
+
 	runs, err := db.ListPerfRuns(10)
 	if err != nil {
 		t.Fatalf("ListPerfRuns: %v", err)
 	}
-	if len(runs) != 1 || runs[0].DeploymentID != depID || len(runs[0].Profiles) == 0 || runs[0].Profiles[0] != "gate-remote" {
-		t.Fatalf("ListPerfRuns = %+v, want dep #%d with profile gate-remote", runs, depID)
+	if len(runs) != 2 {
+		t.Fatalf("len(runs) = %d, want 2", len(runs))
+	}
+	if runs[0].LitestreamRef != "v0.5.22" {
+		t.Fatalf("runs[0].LitestreamRef = %q, want v0.5.22", runs[0].LitestreamRef)
+	}
+	if runs[1].DeploymentID != depID || runs[1].EndedAt == nil || len(runs[1].Profiles) == 0 || runs[1].Profiles[0] != "gate-remote" {
+		t.Fatalf("runs[1] = %+v, want dep #%d with EndedAt and profile gate-remote", runs[1], depID)
 	}
 }
