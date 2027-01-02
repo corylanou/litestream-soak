@@ -52,9 +52,10 @@ type homePastRun struct {
 	Fleet        string
 	Duration     string
 	EndedText    string
-	ChecksPassed int
-	ChecksFailed int
-	HasChecks    bool
+	ChecksPassed  int
+	ChecksFailed  int
+	ChecksAborted int
+	HasChecks     bool
 	WorkerURL    string
 	CompareURL   string
 }
@@ -440,9 +441,10 @@ func (a *API) buildHomePastRuns(now time.Time) []homePastRun {
 			Fleet:        perfRunFleetTag(r.Profiles),
 			Duration:     formatPerfRunDuration(dur),
 			EndedText:    r.EndedAt.UTC().Format("Jan 2"),
-			ChecksPassed: ct.Passed,
-			ChecksFailed: ct.Failed + ct.Aborted,
-			HasChecks:    ct.Passed+ct.Failed+ct.Aborted > 0,
+			ChecksPassed:  ct.Passed,
+			ChecksFailed:  ct.Failed,
+			ChecksAborted: ct.Aborted,
+			HasChecks:     ct.Passed+ct.Failed+ct.Aborted > 0,
 		}
 		firstProfile := ""
 		if len(r.Profiles) > 0 {

@@ -326,7 +326,7 @@
                 <td><span class="worker-name">{{.Ref}}</span><div class="worker-sub"><code class="mono">{{.ShortSHA}}</code> · #{{.DeploymentID}}</div></td>
                 <td data-label="Profile" class="cell-muted">{{if .Fleet}}{{.Fleet}}{{else}}—{{end}}</td>
                 <td data-label="Duration" class="cell-muted">{{.Duration}}</td>
-                <td data-label="Checks">{{if .HasChecks}}<span class="{{if gt .ChecksFailed 0}}status-bad{{else}}signal-ok{{end}}">{{.ChecksPassed}} passed{{if gt .ChecksFailed 0}} · {{.ChecksFailed}} failed{{end}}</span>{{else}}<span class="cell-muted">—</span>{{end}}</td>
+                <td data-label="Checks">{{if .HasChecks}}<span class="{{if gt .ChecksFailed 0}}status-bad{{else}}signal-ok{{end}}">{{.ChecksPassed}} passed{{if gt .ChecksFailed 0}} · {{.ChecksFailed}} failed{{end}}</span>{{if gt .ChecksAborted 0}} <span class="cell-muted">· {{.ChecksAborted}} aborted</span>{{end}}{{else}}<span class="cell-muted">—</span>{{end}}</td>
                 <td data-label="Ended" class="cell-muted">{{.EndedText}}</td>
                 <td data-label="Actions">
                   <div class="feed-actions">

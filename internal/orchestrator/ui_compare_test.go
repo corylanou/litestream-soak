@@ -359,3 +359,38 @@ func TestPerfCompareHandlersAndBenchmarkIngest(t *testing.T) {
 		t.Fatalf("GET /api/perf/compare = %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestHomePastRunsSeparatesAbortedFromFailed(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	data := homePageData{
+		PastRuns: []homePastRun{
+			{
+				DeploymentID:  318,
+				Ref:           "v0.5.22",
+				ShortSHA:      "dd363f05",
+				Fleet:         "sentinels",
+				Duration:      "4h 32m",
+				EndedText:     "Jan 1",
+				ChecksPassed:  86,
+				ChecksFailed:  0,
+				ChecksAborted: 5,
+				HasChecks:     true,
+			},
+		},
+	}
+	if err := uiTemplates.ExecuteTemplate(&buf, "home_body", data); err != nil {
+		t.Fatalf("ExecuteTemplate(home_body): %v", err)
+	}
+	html := buf.String()
+	if !strings.Contains(html, `class="signal-ok">86 passed</span>`) {
+		t.Fatalf("0-failure run with aborts should render green signal-ok, got:\n%s", html)
+	}
+	if !strings.Contains(html, `class="cell-muted">· 5 aborted</span>`) {
+		t.Fatalf("aborts should render separately in muted text")
+	}
+	if strings.Contains(html, "5 failed") {
+		t.Fatalf("aborts must not be counted as failed")
+	}
+}
