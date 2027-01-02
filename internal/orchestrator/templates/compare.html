@@ -72,9 +72,9 @@
   {{else}}
     <section class="capture" id="compare-capture" aria-labelledby="verdict">
       <div class="verdict-kicker">
-        <b>Litestream soak comparison</b>
-        {{if .Comparison.RunA.WorkerURL}}<a class="kicker-link" href="{{.Comparison.RunA.WorkerURL}}"><i class="sw sw-a"></i>{{.Comparison.RunA.Ref}} · {{.Comparison.RunA.ShortSHA}}</a>{{else}}<span><i class="sw sw-a"></i>{{.Comparison.RunA.Ref}} · {{.Comparison.RunA.ShortSHA}}</span>{{end}}
-        {{if .Comparison.RunB.WorkerURL}}<a class="kicker-link" href="{{.Comparison.RunB.WorkerURL}}"><i class="sw sw-b"></i>{{.Comparison.RunB.Ref}} · {{.Comparison.RunB.ShortSHA}}</a>{{else}}<span><i class="sw sw-b"></i>{{.Comparison.RunB.Ref}} · {{.Comparison.RunB.ShortSHA}}</span>{{end}}
+        <b>How {{.Comparison.RunB.Ref}} compares to {{.Comparison.RunA.Ref}}</b>
+        {{if .Comparison.RunA.WorkerURL}}<a class="kicker-link" href="{{.Comparison.RunA.WorkerURL}}"><i class="sw sw-a"></i>Baseline: {{.Comparison.RunA.Ref}} · {{.Comparison.RunA.ShortSHA}}</a>{{else}}<span><i class="sw sw-a"></i>Baseline: {{.Comparison.RunA.Ref}} · {{.Comparison.RunA.ShortSHA}}</span>{{end}}
+        {{if .Comparison.RunB.WorkerURL}}<a class="kicker-link" href="{{.Comparison.RunB.WorkerURL}}"><i class="sw sw-b"></i>Candidate: {{.Comparison.RunB.Ref}} · {{.Comparison.RunB.ShortSHA}}</a>{{else}}<span><i class="sw sw-b"></i>Candidate: {{.Comparison.RunB.Ref}} · {{.Comparison.RunB.ShortSHA}}</span>{{end}}
       </div>
       <h1 class="verdict" id="verdict">{{.Comparison.Verdict}}</h1>
       {{if not .Comparison.HasSharedProfile}}
@@ -91,10 +91,13 @@
       <dl class="hl-grid">
         {{range .Comparison.Headlines}}
         <div class="hl">
-          <dt>{{.Label}}</dt>
+          <dt>
+            <span>{{.Label}}</span>
+            {{if eq .Delta.Direction "good"}}<span class="verdict-pill pill-good">Better</span>{{else if eq .Delta.Direction "bad"}}<span class="verdict-pill pill-bad">Worse</span>{{else if .Delta.HasDelta}}<span class="verdict-pill pill-flat">Same</span>{{end}}
+          </dt>
           <dd>
-            <span class="hl-num">{{.Num}}</span>{{if .Word}} <span class="hl-word {{.Tone}}">{{.Word}}</span>{{end}}
-            <span class="hl-values">{{.Values}}</span>
+            <span class="hl-num {{.Tone}}">{{.Num}}</span>{{if .Word}} <span class="hl-word {{.Tone}}">{{$.Comparison.RunB.Ref}} {{.Word}}</span>{{end}}
+            <span class="hl-values">{{.Values}} <span class="hl-dir">({{$.Comparison.RunA.Ref}} → {{$.Comparison.RunB.Ref}})</span></span>
             <span class="hl-context">{{.Context}}</span>
           </dd>
         </div>
@@ -122,7 +125,10 @@
               <div class="bar-line"><span class="bar bar-a" style="width:{{printf "%.1f" .WidthA}}%"></span><span class="bar-val">{{.ValueA}}</span></div>
               <div class="bar-line"><span class="bar bar-b" style="width:{{printf "%.1f" .WidthB}}%"></span><span class="bar-val bar-val-b">{{.ValueB}}</span></div>
             </div>
-            <div class="bar-change {{.Tone}}">{{.Change}}</div>
+            <div class="bar-change {{.Tone}}">
+              {{if eq .Delta.Direction "good"}}<span class="verdict-pill pill-good">Better</span>{{else if eq .Delta.Direction "bad"}}<span class="verdict-pill pill-bad">Worse</span>{{else if .Delta.HasDelta}}<span class="verdict-pill pill-flat">Same</span>{{end}}
+              <span>{{if .Delta.HasDelta}}{{$.Comparison.RunB.Ref}} {{end}}{{.Change}}</span>
+            </div>
           </div>
           {{end}}
         </div>
@@ -149,7 +155,10 @@
               <h3>{{.Title}}</h3>
               <p class="chart2-note">{{.Note}}</p>
             </div>
-            <div class="chart2-change {{.Tone}}">{{.Change}}</div>
+            <div class="chart2-change {{.Tone}}">
+              {{if eq .Delta.Direction "good"}}<span class="verdict-pill pill-good">Better</span>{{else if eq .Delta.Direction "bad"}}<span class="verdict-pill pill-bad">Worse</span>{{else if .Delta.HasDelta}}<span class="verdict-pill pill-flat">Same</span>{{end}}
+              <span>{{if .Delta.HasDelta}}{{$.Comparison.RunB.Ref}} {{end}}{{.Change}}</span>
+            </div>
           </figcaption>
           <div class="chart2-legend">
             <span><i class="sw sw-a"></i>{{$.Comparison.RunA.Ref}} <b>{{.ValueA}}</b></span>
@@ -184,7 +193,10 @@
               <h3>{{.Title}}</h3>
               <p class="chart2-note">{{.Note}}</p>
             </div>
-            <div class="chart2-change {{.Tone}}">{{.Change}}</div>
+            <div class="chart2-change {{.Tone}}">
+              {{if eq .Delta.Direction "good"}}<span class="verdict-pill pill-good">Better</span>{{else if eq .Delta.Direction "bad"}}<span class="verdict-pill pill-bad">Worse</span>{{else if .Delta.HasDelta}}<span class="verdict-pill pill-flat">Same</span>{{end}}
+              <span>{{if .Delta.HasDelta}}{{$.Comparison.RunB.Ref}} {{end}}{{.Change}}</span>
+            </div>
           </figcaption>
           <div class="chart2-legend">
             <span><i class="sw sw-a"></i>{{$.Comparison.RunA.Ref}} <b>{{.ValueA}}</b></span>
@@ -219,7 +231,10 @@
               <div class="bar-line"><span class="bar bar-a" style="width:{{printf "%.1f" .WidthA}}%"></span><span class="bar-val">{{.ValueA}}</span></div>
               <div class="bar-line"><span class="bar bar-b" style="width:{{printf "%.1f" .WidthB}}%"></span><span class="bar-val bar-val-b">{{.ValueB}}</span></div>
             </div>
-            <div class="bar-change {{.Tone}}">{{.Change}}</div>
+            <div class="bar-change {{.Tone}}">
+              {{if eq .Delta.Direction "good"}}<span class="verdict-pill pill-good">Better</span>{{else if eq .Delta.Direction "bad"}}<span class="verdict-pill pill-bad">Worse</span>{{else if .Delta.HasDelta}}<span class="verdict-pill pill-flat">Same</span>{{end}}
+              <span>{{if .Delta.HasDelta}}{{$.Comparison.RunB.Ref}} {{end}}{{.Change}}</span>
+            </div>
           </div>
           {{end}}
         </div>
