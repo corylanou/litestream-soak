@@ -25,6 +25,8 @@ type perfCompareInput struct {
 type perfRunOption struct {
 	DeploymentID int    `json:"deployment_id"`
 	Label        string `json:"label"`
+	ProfilesCSV  string `json:"profiles_csv,omitempty"`
+	ShortSHA     string `json:"short_sha,omitempty"`
 	Active       bool   `json:"active"`
 }
 
@@ -1229,12 +1231,13 @@ func buildPerfPickerOptions(runs []model.PerfRun, now time.Time) (active, archiv
 			parts = append(parts, fleet)
 		}
 		parts = append(parts, dur)
+		profilesCSV := strings.Join(r.Profiles, ",")
 		if r.EndedAt == nil {
 			parts = append(parts, fmt.Sprintf("running (#%d)", r.DeploymentID))
-			active = append(active, perfRunOption{DeploymentID: r.DeploymentID, Label: strings.Join(parts, " · "), Active: true})
+			active = append(active, perfRunOption{DeploymentID: r.DeploymentID, Label: strings.Join(parts, " · "), ProfilesCSV: profilesCSV, ShortSHA: short, Active: true})
 		} else {
 			parts = append(parts, fmt.Sprintf("archived (#%d)", r.DeploymentID))
-			archived = append(archived, perfRunOption{DeploymentID: r.DeploymentID, Label: strings.Join(parts, " · "), Active: false})
+			archived = append(archived, perfRunOption{DeploymentID: r.DeploymentID, Label: strings.Join(parts, " · "), ProfilesCSV: profilesCSV, ShortSHA: short, Active: false})
 		}
 	}
 	return active, archived

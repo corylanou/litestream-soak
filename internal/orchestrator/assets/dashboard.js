@@ -322,12 +322,61 @@
     });
   }
 
+  function parseProfiles(opt) {
+    if (!opt || !opt.dataset || !opt.dataset.profiles) return [];
+    return opt.dataset.profiles.split(",").filter(Boolean);
+  }
+
+  function hasSharedProfile(aProfs, bProfs) {
+    for (var i = 0; i < aProfs.length; i++) {
+      if (bProfs.indexOf(aProfs[i]) !== -1) return true;
+    }
+    return false;
+  }
+
+  function autoPairCounterpart(changedSelect, otherSelect) {
+    if (!changedSelect || !otherSelect) return;
+    var chosen = changedSelect.options[changedSelect.selectedIndex];
+    var other = otherSelect.options[otherSelect.selectedIndex];
+    var chosenProfs = parseProfiles(chosen);
+    if (!chosen || !chosen.value || chosenProfs.length === 0) return;
+    if (other && other.value && other.value !== chosen.value && hasSharedProfile(chosenProfs, parseProfiles(other))) {
+      return;
+    }
+    var chosenSHA = chosen.dataset.sha || "";
+    var bestDiffSHA = null;
+    var bestAny = null;
+    for (var i = 0; i < otherSelect.options.length; i++) {
+      var opt = otherSelect.options[i];
+      if (!opt.value || opt.value === chosen.value) continue;
+      if (!hasSharedProfile(chosenProfs, parseProfiles(opt))) continue;
+      if (!bestAny) bestAny = opt;
+      if (chosenSHA && opt.dataset.sha && opt.dataset.sha !== chosenSHA) {
+        bestDiffSHA = opt;
+        break;
+      }
+    }
+    var pick = bestDiffSHA || bestAny;
+    if (pick) otherSelect.value = pick.value;
+  }
+
   function bindComparePicker() {
-    document.querySelectorAll(".picker2 select").forEach(function (select) {
+    var form = document.querySelector(".picker2");
+    if (!form) return;
+    var selA = form.querySelector('select[name="a"]');
+    var selB = form.querySelector('select[name="b"]');
+    var selProfile = form.querySelector('select[name="profile"]');
+    form.querySelectorAll("select").forEach(function (select) {
       select.addEventListener("change", function () {
-        if (select.form && select.form.dataset.preview !== "true") {
-          select.form.submit();
+        if (form.dataset.preview === "true") return;
+        if (select === selA) {
+          autoPairCounterpart(selA, selB);
+          if (selProfile) selProfile.disabled = true;
+        } else if (select === selB) {
+          autoPairCounterpart(selB, selA);
+          if (selProfile) selProfile.disabled = true;
         }
+        form.submit();
       });
     });
   }

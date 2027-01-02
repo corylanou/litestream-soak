@@ -25,12 +25,12 @@
         <option value="">Select baseline…</option>
         {{if .ActiveOptions}}
         <optgroup label="Active">
-          {{range .ActiveOptions}}<option value="{{.DeploymentID}}"{{if eq .DeploymentID $.SelectedA}} selected{{end}}>{{.Label}}</option>{{end}}
+          {{range .ActiveOptions}}<option value="{{.DeploymentID}}" data-profiles="{{.ProfilesCSV}}" data-sha="{{.ShortSHA}}"{{if eq .DeploymentID $.SelectedA}} selected{{end}}>{{.Label}}</option>{{end}}
         </optgroup>
         {{end}}
         {{if .ArchivedOptions}}
         <optgroup label="Archived">
-          {{range .ArchivedOptions}}<option value="{{.DeploymentID}}"{{if eq .DeploymentID $.SelectedA}} selected{{end}}>{{.Label}}</option>{{end}}
+          {{range .ArchivedOptions}}<option value="{{.DeploymentID}}" data-profiles="{{.ProfilesCSV}}" data-sha="{{.ShortSHA}}"{{if eq .DeploymentID $.SelectedA}} selected{{end}}>{{.Label}}</option>{{end}}
         </optgroup>
         {{end}}
       </select>
@@ -41,12 +41,12 @@
         <option value="">Select candidate…</option>
         {{if .ActiveOptions}}
         <optgroup label="Active">
-          {{range .ActiveOptions}}<option value="{{.DeploymentID}}"{{if eq .DeploymentID $.SelectedB}} selected{{end}}>{{.Label}}</option>{{end}}
+          {{range .ActiveOptions}}<option value="{{.DeploymentID}}" data-profiles="{{.ProfilesCSV}}" data-sha="{{.ShortSHA}}"{{if eq .DeploymentID $.SelectedB}} selected{{end}}>{{.Label}}</option>{{end}}
         </optgroup>
         {{end}}
         {{if .ArchivedOptions}}
         <optgroup label="Archived">
-          {{range .ArchivedOptions}}<option value="{{.DeploymentID}}"{{if eq .DeploymentID $.SelectedB}} selected{{end}}>{{.Label}}</option>{{end}}
+          {{range .ArchivedOptions}}<option value="{{.DeploymentID}}" data-profiles="{{.ProfilesCSV}}" data-sha="{{.ShortSHA}}"{{if eq .DeploymentID $.SelectedB}} selected{{end}}>{{.Label}}</option>{{end}}
         </optgroup>
         {{end}}
       </select>
@@ -102,7 +102,7 @@
       </dl>
       {{end}}
 
-      {{if .Comparison.BenchRows}}
+      {{if and .Comparison.HasSharedProfile .Comparison.BenchRows}}
       <div class="bars">
         <div class="bars-head">
           <h2>Restore speed and first copy</h2>
