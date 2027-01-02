@@ -144,30 +144,38 @@ type perfChecksSummary struct {
 	TotalB   int `json:"total_b"`
 }
 
+type perfSuggestedPair struct {
+	Label string `json:"label"`
+	URL   string `json:"url"`
+}
+
 type perfComparisonView struct {
-	HasPair           bool                    `json:"has_pair"`
-	RunA              *perfRunSummary         `json:"run_a,omitempty"`
-	RunB              *perfRunSummary         `json:"run_b,omitempty"`
-	Profile           string                  `json:"profile"`
-	ProfileOptions    []perfProfileOption     `json:"profile_options,omitempty"`
-	BucketMinutes     int                     `json:"bucket_minutes"`
-	CommonWindowText  string                  `json:"common_window_text"`
-	CommonWindowShort string                  `json:"common_window_short"`
-	CommonBuckets     int                     `json:"common_buckets"`
-	Verdict           string                  `json:"verdict"`
-	Caveat            string                  `json:"caveat"`
-	Headlines         []CompareHeadline       `json:"headlines,omitempty"`
-	BenchRows         []compareBarRow         `json:"bench_rows,omitempty"`
-	SteadyCharts      []compareChartCard      `json:"steady_charts,omitempty"`
-	VerifyCharts      []compareChartCard      `json:"verify_charts,omitempty"`
-	Facts             []compareFact           `json:"facts,omitempty"`
-	LargeDB           *comparePhaseSection    `json:"large_db,omitempty"`
-	ChartData         perfCompareChartPayload `json:"chart_data"`
-	HasSoakData       bool                    `json:"has_soak_data"`
-	HasBenchData      bool                    `json:"has_bench_data"`
-	Checks            perfChecksSummary       `json:"checks"`
-	CopyMarkdown      string                  `json:"copy_markdown"`
-	GeneratedAt       time.Time               `json:"generated_at"`
+	HasPair            bool                    `json:"has_pair"`
+	HasSharedProfile   bool                    `json:"has_shared_profile"`
+	NoSharedProfileMsg string                  `json:"no_shared_profile_msg,omitempty"`
+	SuggestedPairs     []perfSuggestedPair     `json:"suggested_pairs,omitempty"`
+	RunA               *perfRunSummary         `json:"run_a,omitempty"`
+	RunB               *perfRunSummary         `json:"run_b,omitempty"`
+	Profile            string                  `json:"profile"`
+	ProfileOptions     []perfProfileOption     `json:"profile_options,omitempty"`
+	BucketMinutes      int                     `json:"bucket_minutes"`
+	CommonWindowText   string                  `json:"common_window_text"`
+	CommonWindowShort  string                  `json:"common_window_short"`
+	CommonBuckets      int                     `json:"common_buckets"`
+	Verdict            string                  `json:"verdict"`
+	Caveat             string                  `json:"caveat"`
+	Headlines          []CompareHeadline       `json:"headlines,omitempty"`
+	BenchRows          []compareBarRow         `json:"bench_rows,omitempty"`
+	SteadyCharts       []compareChartCard      `json:"steady_charts,omitempty"`
+	VerifyCharts       []compareChartCard      `json:"verify_charts,omitempty"`
+	Facts              []compareFact           `json:"facts,omitempty"`
+	LargeDB            *comparePhaseSection    `json:"large_db,omitempty"`
+	ChartData          perfCompareChartPayload `json:"chart_data"`
+	HasSoakData        bool                    `json:"has_soak_data"`
+	HasBenchData       bool                    `json:"has_bench_data"`
+	Checks             perfChecksSummary       `json:"checks"`
+	CopyMarkdown       string                  `json:"copy_markdown"`
+	GeneratedAt        time.Time               `json:"generated_at"`
 }
 
 type perfComparePageData struct {
@@ -409,86 +417,19 @@ func computePerfDelta(a, b *float64, useMultiplier bool) perfDeltaView {
 	}
 }
 
-// buildCompareVerdict builds the single headline verdict sentence per v2 rules:
-// "<B ref> (<B sha>) vs <A ref>: <wins/regressions>, <n> failures"
-func buildCompareVerdict(runA, runB perfRunSummary, headlines []CompareHeadline, failuresB int) string {
-	failWord := "failures"
-	if failuresB == 1 {
-		failWord = "failure"
-	}
-
-	type scored struct {
-		name  string
-		word  string
-		score float64
-	}
-	var regressions, wins []scored
-	for _, h := range headlines {
-		if !h.Delta.HasDelta || h.WinName == "" {
-			continue
-		}
-		score := math.Abs(h.Delta.Pct)
-		if h.Delta.Multiplier >= 1.5 {
-			score = h.Delta.Multiplier * 100
-		}
-		switch h.Delta.Direction {
-		case "bad":
-			regressions = append(regressions, scored{name: h.WinName, word: h.Delta.Word, score: score})
-		case "good":
-			wins = append(wins, scored{name: h.WinName, word: h.Delta.Word, score: score})
-		}
-	}
-	sort.Slice(regressions, func(i, j int) bool { return regressions[i].score > regressions[j].score })
-	sort.Slice(wins, func(i, j int) bool { return wins[i].score > wins[j].score })
-
-	var clause string
-	switch {
-	case len(regressions) > 0:
-		r := regressions[0]
-		verb := "slower"
-		if r.word == "higher" {
-			verb = "higher"
-		}
-		clause = fmt.Sprintf("%s %s", verb, r.name)
-		if len(wins) > 0 {
-			w := wins[0]
-			wVerb := "faster"
-			if w.word == "lower" {
-				wVerb = "lower"
+// buildCompareTitle returns a clean factual H1 title: "<RefB> (<ShortSHAB>) vs <RefA> (<ShortSHAA>)".
+func buildCompareTitle(runA, runB perfRunSummary) string {
+	fmtRun := func(r perfRunSummary) string {
+		label := strings.TrimSpace(r.Ref)
+		if r.ShortSHA != "" && !strings.Contains(label, r.ShortSHA) {
+			if label == "" {
+				return r.ShortSHA
 			}
-			clause += fmt.Sprintf(", %s %s", wVerb, w.name)
+			return fmt.Sprintf("%s (%s)", label, r.ShortSHA)
 		}
-	case len(wins) >= 2:
-		w1, w2 := wins[0], wins[1]
-		v1 := "faster"
-		if w1.word == "lower" {
-			v1 = "lower"
-		}
-		v2 := "faster"
-		if w2.word == "lower" {
-			v2 = "lower"
-		}
-		if v1 == v2 {
-			clause = fmt.Sprintf("%s %s and %s", v1, w1.name, w2.name)
-		} else {
-			clause = fmt.Sprintf("%s %s and %s %s", v1, w1.name, v2, w2.name)
-		}
-	case len(wins) == 1:
-		w := wins[0]
-		v := "faster"
-		if w.word == "lower" {
-			v = "lower"
-		}
-		clause = fmt.Sprintf("%s %s", v, w.name)
-	default:
-		clause = "no significant change"
+		return label
 	}
-
-	bLabel := runB.Ref
-	if runB.ShortSHA != "" && !strings.Contains(bLabel, runB.ShortSHA) {
-		bLabel = fmt.Sprintf("%s (%s)", bLabel, runB.ShortSHA)
-	}
-	return fmt.Sprintf("%s vs %s: %s, %d %s", bLabel, runA.Ref, clause, failuresB, failWord)
+	return fmt.Sprintf("%s vs %s", fmtRun(runB), fmtRun(runA))
 }
 
 type bucketAgg struct {
@@ -691,27 +632,28 @@ func buildPerfComparison(a, b perfCompareInput, requestedProfile string, meterin
 
 	// Profiles & selection.
 	orderedProfiles, inA, inB := orderCompareProfiles(a.Run.Profiles, b.Run.Profiles)
-	selected := strings.TrimSpace(requestedProfile)
-	if selected == "" || (!inA[selected] && !inB[selected]) {
-		for _, p := range orderedProfiles {
-			if inA[p] && inB[p] {
-				selected = p
-				break
-			}
+	var sharedProfiles []string
+	for _, p := range orderedProfiles {
+		if inA[p] && inB[p] {
+			sharedProfiles = append(sharedProfiles, p)
 		}
-		if selected == "" && len(orderedProfiles) > 0 {
-			selected = orderedProfiles[0]
+	}
+	selected := strings.TrimSpace(requestedProfile)
+	if selected == "" || !(inA[selected] && inB[selected]) {
+		if len(sharedProfiles) > 0 {
+			selected = sharedProfiles[0]
+		} else {
+			selected = ""
 		}
 	}
 	view.Profile = selected
-	for _, p := range orderedProfiles {
-		if inA[p] && inB[p] {
-			view.ProfileOptions = append(view.ProfileOptions, perfProfileOption{Name: p, Active: p == selected})
-		}
+	view.HasSharedProfile = len(sharedProfiles) > 0
+	for _, p := range sharedProfiles {
+		view.ProfileOptions = append(view.ProfileOptions, perfProfileOption{Name: p, Active: p == selected})
 	}
-	if len(view.ProfileOptions) == 0 && selected != "" {
-		view.ProfileOptions = append(view.ProfileOptions, perfProfileOption{Name: selected, Active: true})
-	}
+
+	// Clean factual title (no generated verdict prose).
+	view.Verdict = buildCompareTitle(runA, runB)
 
 	// Common window & bucket width.
 	durA := perfRunDuration(a.Run, now)
@@ -724,6 +666,67 @@ func buildPerfComparison(a, b perfCompareInput, requestedProfile string, meterin
 	commonHours := math.Round(commonDur.Hours()*100) / 100
 	if commonHours <= 0 {
 		commonHours = 1
+	}
+
+	// Benchmark lookup (first_copy, snapshot_restore, restore_with_updates).
+	type bKey struct{ scenario, metric, variant string }
+	bMapA := make(map[bKey]float64, len(a.Bench))
+	bMapB := make(map[bKey]float64, len(b.Bench))
+	for _, r := range a.Bench {
+		bMapA[bKey{r.Scenario, r.Metric, r.Variant}] = r.Value
+	}
+	for _, r := range b.Bench {
+		bMapB[bKey{r.Scenario, r.Metric, r.Variant}] = r.Value
+	}
+	if len(bMapA) > 0 || len(bMapB) > 0 {
+		view.HasBenchData = true
+	}
+	findBench := func(scenario, metric string) (*float64, *float64) {
+		for _, variant := range []string{"mixed", ""} {
+			k := bKey{scenario, metric, variant}
+			va, okA := bMapA[k]
+			vb, okB := bMapB[k]
+			if okA || okB {
+				var pa, pb *float64
+				if okA {
+					v := va
+					pa = &v
+				}
+				if okB {
+					v := vb
+					pb = &v
+				}
+				return pa, pb
+			}
+		}
+		return nil, nil
+	}
+
+	fcA, fcB := findBench("first_copy", "duration_ms")
+	srA, srB := findBench("snapshot_restore", "duration_ms")
+	ruA, ruB := findBench("restore_with_updates", "duration_ms")
+
+	if !view.HasSharedProfile {
+		profsAStr := "no recorded profiles"
+		if len(a.Run.Profiles) > 0 {
+			profsAStr = strings.Join(a.Run.Profiles, ", ")
+		}
+		profsBStr := "no recorded profiles"
+		if len(b.Run.Profiles) > 0 {
+			profsBStr = strings.Join(b.Run.Profiles, ", ")
+		}
+		view.NoSharedProfileMsg = fmt.Sprintf("No shared soak profile: #%d ran %s; #%d ran %s.", a.Run.DeploymentID, profsAStr, b.Run.DeploymentID, profsBStr)
+		if fcA != nil || fcB != nil {
+			view.BenchRows = append(view.BenchRows, makeBarRow("First copy", "initial snapshot to empty replica", runA.Ref, runB.Ref, "ms", fcA, fcB, 0, true))
+		}
+		if srA != nil || srB != nil {
+			view.BenchRows = append(view.BenchRows, makeBarRow("Snapshot restore", "single full snapshot", runA.Ref, runB.Ref, "ms", srA, srB, 0, true))
+		}
+		if ruA != nil || ruB != nil {
+			view.BenchRows = append(view.BenchRows, makeBarRow("Restore with updates", "snapshot plus incremental LTX files", runA.Ref, runB.Ref, "ms", ruA, ruB, 0, true))
+		}
+		view.CopyMarkdown = buildPerfCopyMarkdown(view)
+		return view
 	}
 
 	// Count checks over common window.
@@ -811,44 +814,6 @@ func buildPerfComparison(a, b perfCompareInput, requestedProfile string, meterin
 		}
 	}
 
-	// Benchmark lookup (first_copy, snapshot_restore, restore_with_updates).
-	type bKey struct{ scenario, metric, variant string }
-	bMapA := make(map[bKey]float64, len(a.Bench))
-	bMapB := make(map[bKey]float64, len(b.Bench))
-	for _, r := range a.Bench {
-		bMapA[bKey{r.Scenario, r.Metric, r.Variant}] = r.Value
-	}
-	for _, r := range b.Bench {
-		bMapB[bKey{r.Scenario, r.Metric, r.Variant}] = r.Value
-	}
-	if len(bMapA) > 0 || len(bMapB) > 0 {
-		view.HasBenchData = true
-	}
-	findBench := func(scenario, metric string) (*float64, *float64) {
-		for _, variant := range []string{"mixed", ""} {
-			k := bKey{scenario, metric, variant}
-			va, okA := bMapA[k]
-			vb, okB := bMapB[k]
-			if okA || okB {
-				var pa, pb *float64
-				if okA {
-					v := va
-					pa = &v
-				}
-				if okB {
-					v := vb
-					pb = &v
-				}
-				return pa, pb
-			}
-		}
-		return nil, nil
-	}
-
-	fcA, fcB := findBench("first_copy", "duration_ms")
-	srA, srB := findBench("snapshot_restore", "duration_ms")
-	ruA, ruB := findBench("restore_with_updates", "duration_ms")
-
 	// 4 giant headline numbers per v2 spec.
 	restHeadlineA, restHeadlineB := largeRestA, largeRestB
 	restContext := largeDBSizeText + " database"
@@ -888,9 +853,7 @@ func buildPerfComparison(a, b perfCompareInput, requestedProfile string, meterin
 		makeHeadline("rss", "Peak memory", "memory", "mb", "RSS high-water mark", stA.rssMax, stB.rssMax, false),
 	}
 
-	// Verdict sentence (single H1).
 	failuresB := view.Checks.FailedB + view.Checks.AbortedB
-	view.Verdict = buildCompareVerdict(runA, runB, view.Headlines, failuresB)
 
 	// Single muted caveat line (zero banners).
 	var caveatParts []string
@@ -1194,45 +1157,160 @@ func buildPerfCopyMarkdown(view perfComparisonView) string {
 	return sb.String()
 }
 
+func perfRunFleetTag(profiles []string) string {
+	if len(profiles) == 0 {
+		return ""
+	}
+	sentinelCount := 0
+	for _, p := range profiles {
+		if strings.HasPrefix(p, "sentinel-") {
+			sentinelCount++
+		}
+	}
+	if sentinelCount >= 2 && sentinelCount == len(profiles) {
+		return "sentinels"
+	}
+	if len(profiles) == 1 {
+		return profiles[0]
+	}
+	if len(profiles) == 2 {
+		return profiles[0] + "+" + profiles[1]
+	}
+	if sentinelCount >= 2 {
+		return "sentinels"
+	}
+	return fmt.Sprintf("%s +%d", profiles[0], len(profiles)-1)
+}
+
+func sharedProfilesBetween(a, b model.PerfRun) []string {
+	if len(a.Profiles) == 0 || len(b.Profiles) == 0 {
+		return nil
+	}
+	setA := make(map[string]bool, len(a.Profiles))
+	for _, p := range a.Profiles {
+		setA[p] = true
+	}
+	var shared []string
+	for _, p := range perfFleetProfileOrder {
+		if setA[p] {
+			for _, bp := range b.Profiles {
+				if bp == p {
+					shared = append(shared, p)
+					break
+				}
+			}
+		}
+	}
+	if len(shared) > 0 {
+		return shared
+	}
+	for _, bp := range b.Profiles {
+		if setA[bp] {
+			shared = append(shared, bp)
+		}
+	}
+	sort.Strings(shared)
+	return shared
+}
+
 func buildPerfPickerOptions(runs []model.PerfRun, now time.Time) (active, archived []perfRunOption) {
 	for _, r := range runs {
 		ref := perfRunDisplayRef(r)
 		short := short8(r.LitestreamSHA)
-		head := ref
+		dur := formatPerfRunDuration(perfRunDuration(r, now))
+		fleet := perfRunFleetTag(r.Profiles)
+		parts := []string{ref}
 		if short != "" && !strings.Contains(ref, short) {
-			head += " · " + short
+			parts = append(parts, short)
 		}
+		if fleet != "" {
+			parts = append(parts, fleet)
+		}
+		parts = append(parts, dur)
 		if r.EndedAt == nil {
-			label := fmt.Sprintf("%s · running (#%d)", head, r.DeploymentID)
-			active = append(active, perfRunOption{DeploymentID: r.DeploymentID, Label: label, Active: true})
+			parts = append(parts, fmt.Sprintf("running (#%d)", r.DeploymentID))
+			active = append(active, perfRunOption{DeploymentID: r.DeploymentID, Label: strings.Join(parts, " · "), Active: true})
 		} else {
-			label := fmt.Sprintf("%s · archived (#%d)", head, r.DeploymentID)
-			archived = append(archived, perfRunOption{DeploymentID: r.DeploymentID, Label: label, Active: false})
+			parts = append(parts, fmt.Sprintf("archived (#%d)", r.DeploymentID))
+			archived = append(archived, perfRunOption{DeploymentID: r.DeploymentID, Label: strings.Join(parts, " · "), Active: false})
 		}
 	}
 	return active, archived
 }
 
+// defaultPerfSelection picks the newest pair of runs (baseline A, candidate B) that
+// share at least one soak profile, preferring different Litestream SHAs.
 func defaultPerfSelection(runs []model.PerfRun) (int, int) {
-	var bRun *model.PerfRun
-	for i := range runs {
-		if runs[i].Source == "main" && len(runs[i].Profiles) > 0 {
-			bRun = &runs[i]
-			break
+	// Pass 1: newest pair sharing >=1 profile with different Litestream SHAs.
+	for i := 0; i < len(runs); i++ {
+		for j := i + 1; j < len(runs); j++ {
+			if runs[i].LitestreamSHA != runs[j].LitestreamSHA && len(sharedProfilesBetween(runs[i], runs[j])) > 0 {
+				// Put older/baseline as A and newer/candidate as B (or v0.5.x tag as A).
+				return orderDefaultPair(runs[j], runs[i])
+			}
 		}
 	}
-	if bRun == nil && len(runs) > 0 {
-		bRun = &runs[0]
-	}
-	if bRun == nil {
-		return 0, 0
-	}
-	for i := range runs {
-		if runs[i].DeploymentID != bRun.DeploymentID && runs[i].LitestreamSHA != bRun.LitestreamSHA {
-			return runs[i].DeploymentID, bRun.DeploymentID
+	// Pass 2: newest pair sharing >=1 profile (even if same SHA).
+	for i := 0; i < len(runs); i++ {
+		for j := i + 1; j < len(runs); j++ {
+			if len(sharedProfilesBetween(runs[i], runs[j])) > 0 {
+				return orderDefaultPair(runs[j], runs[i])
+			}
 		}
 	}
-	return 0, bRun.DeploymentID
+	return 0, 0
+}
+
+func orderDefaultPair(older, newer model.PerfRun) (int, int) {
+	// Prefer a tagged release or rcbase- as Baseline (A), and candidate/main as Candidate (B).
+	if strings.HasPrefix(newer.Source, "rcbase-") || (strings.HasPrefix(newer.LitestreamRef, "v") && !strings.HasPrefix(older.LitestreamRef, "v")) {
+		return newer.DeploymentID, older.DeploymentID
+	}
+	return older.DeploymentID, newer.DeploymentID
+}
+
+func findSuggestedPairs(runs []model.PerfRun, runA, runB model.PerfRun) []perfSuggestedPair {
+	var out []perfSuggestedPair
+	seen := make(map[string]bool)
+	addSuggestion := func(target model.PerfRun) {
+		for _, cand := range runs {
+			if cand.DeploymentID == target.DeploymentID {
+				continue
+			}
+			shared := sharedProfilesBetween(target, cand)
+			if len(shared) == 0 {
+				continue
+			}
+			// Prefer a different SHA first; if none, take any match.
+			if cand.LitestreamSHA == target.LitestreamSHA {
+				continue
+			}
+			aID, bID := orderDefaultPair(cand, target)
+			key := fmt.Sprintf("%d:%d", aID, bID)
+			if seen[key] {
+				return
+			}
+			seen[key] = true
+			prof := shared[0]
+			out = append(out, perfSuggestedPair{
+				Label: fmt.Sprintf("#%d (%s) vs #%d (%s) · %s", aID, perfRunDisplayRef(findRunByID(runs, aID)), bID, perfRunDisplayRef(findRunByID(runs, bID)), prof),
+				URL:   fmt.Sprintf("/ui/compare?a=%d&b=%d&profile=%s", aID, bID, prof),
+			})
+			return
+		}
+	}
+	addSuggestion(runA)
+	addSuggestion(runB)
+	return out
+}
+
+func findRunByID(runs []model.PerfRun, id int) model.PerfRun {
+	for _, r := range runs {
+		if r.DeploymentID == id {
+			return r
+		}
+	}
+	return model.PerfRun{DeploymentID: id}
 }
 
 func (a *API) loadPerfComparison(r *http.Request) (perfComparePageData, int, error) {
@@ -1251,18 +1329,21 @@ func (a *API) loadPerfComparison(r *http.Request) (perfComparePageData, int, err
 	rawB := strings.TrimSpace(r.URL.Query().Get("b"))
 	profile := strings.TrimSpace(r.URL.Query().Get("profile"))
 
+	var idA, idB int
 	if rawA == "" && rawB == "" {
 		defA, defB := defaultPerfSelection(runs)
-		data.SelectedA = defA
-		data.SelectedB = defB
-		data.APIURL = "/api/perf/runs"
-		return data, http.StatusOK, nil
-	}
-
-	idA, errA := strconv.Atoi(rawA)
-	idB, errB := strconv.Atoi(rawB)
-	if rawA == "" || rawB == "" || errA != nil || errB != nil || idA <= 0 || idB <= 0 {
-		return data, http.StatusBadRequest, fmt.Errorf("a and b must be positive numeric deployment IDs")
+		if defA == 0 || defB == 0 {
+			data.APIURL = "/api/perf/runs"
+			return data, http.StatusOK, nil
+		}
+		idA, idB = defA, defB
+	} else {
+		var errA, errB error
+		idA, errA = strconv.Atoi(rawA)
+		idB, errB = strconv.Atoi(rawB)
+		if rawA == "" || rawB == "" || errA != nil || errB != nil || idA <= 0 || idB <= 0 {
+			return data, http.StatusBadRequest, fmt.Errorf("a and b must be positive numeric deployment IDs")
+		}
 	}
 	data.SelectedA = idA
 	data.SelectedB = idB
@@ -1313,13 +1394,17 @@ func (a *API) loadPerfComparison(r *http.Request) (perfComparePageData, int, err
 		}
 	}
 
-	data.Comparison = buildPerfComparison(
+	comp := buildPerfComparison(
 		perfCompareInput{Run: *runA, Points: ptsA, Bench: benchA},
 		perfCompareInput{Run: *runB, Points: ptsB, Bench: benchB},
 		profile,
 		metering,
 		now,
 	)
+	if !comp.HasSharedProfile {
+		comp.SuggestedPairs = findSuggestedPairs(runs, *runA, *runB)
+	}
+	data.Comparison = comp
 	return data, http.StatusOK, nil
 }
 

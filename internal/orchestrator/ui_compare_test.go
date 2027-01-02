@@ -49,56 +49,70 @@ func TestComputePerfDelta(t *testing.T) {
 	}
 }
 
-func TestBuildCompareVerdict(t *testing.T) {
+func TestBuildCompareTitle(t *testing.T) {
 	t.Parallel()
 
 	runA := perfRunSummary{Ref: "v0.5.22", ShortSHA: "dd363f05"}
 	runB := perfRunSummary{Ref: "main", ShortSHA: "f5caac05"}
+	got := buildCompareTitle(runA, runB)
+	want := "main (f5caac05) vs v0.5.22 (dd363f05)"
+	if got != want {
+		t.Fatalf("title = %q, want %q", got, want)
+	}
+}
 
-	tests := []struct {
-		name      string
-		headlines []CompareHeadline
-		failuresB int
-		want      string
-	}{
-		{
-			name: "two wins zero failures",
-			headlines: []CompareHeadline{
-				{WinName: "restore", Delta: computePerfDelta(fptr(3700), fptr(970), true)},
-				{WinName: "first copy", Delta: computePerfDelta(fptr(41000), fptr(20000), true)},
-				{WinName: "CPU", Delta: computePerfDelta(fptr(4.2), fptr(3.4), false)},
-			},
-			failuresB: 0,
-			want:      "main (f5caac05) vs v0.5.22: faster restore and first copy, 0 failures",
-		},
-		{
-			name: "all flat",
-			headlines: []CompareHeadline{
-				{WinName: "restore", Delta: computePerfDelta(fptr(100), fptr(102), true)},
-				{WinName: "CPU", Delta: computePerfDelta(fptr(4.0), fptr(3.9), false)},
-			},
-			failuresB: 0,
-			want:      "main (f5caac05) vs v0.5.22: no significant change, 0 failures",
-		},
-		{
-			name: "regression leads sentence with failures counted",
-			headlines: []CompareHeadline{
-				{WinName: "restore", Delta: computePerfDelta(fptr(100), fptr(200), true)},
-				{WinName: "CPU", Delta: computePerfDelta(fptr(4.0), fptr(2.0), false)},
-			},
-			failuresB: 2,
-			want:      "main (f5caac05) vs v0.5.22: slower restore, lower CPU, 2 failures",
-		},
+func TestDefaultPerfSelectionPrefersSharedProfile(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	runs := []model.PerfRun{
+		{DeploymentID: 321, Source: "rcbase-dd363f05-1", LitestreamRef: "v0.5.22", LitestreamSHA: "dd363f05", StartedAt: now.Add(-1 * time.Hour), Profiles: []string{"gate-remote"}},
+		{DeploymentID: 320, Source: "rc-f5caac05-1", LitestreamRef: "main", LitestreamSHA: "f5caac05", StartedAt: now.Add(-1 * time.Hour), Profiles: []string{"gate-remote"}},
+		{DeploymentID: 319, Source: "main", LitestreamRef: "main", LitestreamSHA: "f5caac05", StartedAt: now.Add(-20 * time.Hour), Profiles: []string{"sentinel-single", "sentinel-manydb", "sentinel-vfs"}},
+		{DeploymentID: 316, Source: "main", LitestreamRef: "main", LitestreamSHA: "53941d9d", StartedAt: now.Add(-48 * time.Hour), Profiles: []string{"sentinel-single", "sentinel-manydb", "sentinel-vfs"}},
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			got := buildCompareVerdict(runA, runB, tc.headlines, tc.failuresB)
-			if got != tc.want {
-				t.Fatalf("verdict = %q, want %q", got, tc.want)
-			}
-		})
+	// Default must pick the newest pair sharing a profile (321 vs 320), never 319 vs 321.
+	aID, bID := defaultPerfSelection(runs)
+	if aID != 321 || bID != 320 {
+		t.Fatalf("defaultPerfSelection = (%d, %d), want (321, 320)", aID, bID)
+	}
+
+	// Picker labels must include fleet/profile tag.
+	active, _ := buildPerfPickerOptions(runs, now)
+	if len(active) != 4 {
+		t.Fatalf("len(active) = %d, want 4", len(active))
+	}
+	if !strings.Contains(active[0].Label, "gate-remote") || !strings.Contains(active[0].Label, "v0.5.22") {
+		t.Fatalf("active[0].Label = %q, want v0.5.22 + gate-remote", active[0].Label)
+	}
+	if !strings.Contains(active[2].Label, "sentinels") {
+		t.Fatalf("active[2].Label = %q, want sentinels", active[2].Label)
+	}
+
+	// Incompatible pair (319 sentinels vs 321 gate-remote) must NOT render empty KPI cards or Steady state.
+	view := buildPerfComparison(
+		perfCompareInput{Run: runs[2]},
+		perfCompareInput{Run: runs[0]},
+		"", nil, now,
+	)
+	view.SuggestedPairs = findSuggestedPairs(runs, runs[2], runs[0])
+	if view.HasSharedProfile {
+		t.Fatalf("expected HasSharedProfile = false")
+	}
+	if len(view.SuggestedPairs) == 0 {
+		t.Fatalf("expected non-empty SuggestedPairs for incompatible runs")
+	}
+	var buf bytes.Buffer
+	if err := uiTemplates.ExecuteTemplate(&buf, "compare", perfComparePageData{Comparison: view}); err != nil {
+		t.Fatalf("ExecuteTemplate(compare no shared profile): %v", err)
+	}
+	html := buf.String()
+	if !strings.Contains(html, "No shared soak profile") || !strings.Contains(html, "Comparable pairs:") {
+		t.Fatalf("incompatible compare page missing empty state or suggested links")
+	}
+	if strings.Contains(html, `class="hl-grid"`) || strings.Contains(html, `id="steady"`) {
+		t.Fatalf("incompatible compare page must not render empty hl-grid or Steady state")
 	}
 }
 

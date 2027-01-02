@@ -77,6 +77,15 @@
         <span><i class="sw sw-b"></i>{{.Comparison.RunB.Ref}} · {{.Comparison.RunB.ShortSHA}}</span>
       </div>
       <h1 class="verdict" id="verdict">{{.Comparison.Verdict}}</h1>
+      {{if not .Comparison.HasSharedProfile}}
+      <p class="verdict-caveat">{{.Comparison.NoSharedProfileMsg}}</p>
+      {{if .Comparison.SuggestedPairs}}
+      <div class="suggest-links">
+        <span class="suggest-label">Comparable pairs:</span>
+        {{range .Comparison.SuggestedPairs}}<a href="{{.URL}}">{{.Label}}</a>{{end}}
+      </div>
+      {{end}}
+      {{else}}
       {{if .Comparison.Caveat}}<p class="verdict-caveat">{{.Comparison.Caveat}}</p>{{end}}
 
       <dl class="hl-grid">
@@ -91,6 +100,7 @@
         </div>
         {{end}}
       </dl>
+      {{end}}
 
       {{if .Comparison.BenchRows}}
       <div class="bars">
@@ -119,12 +129,15 @@
       </div>
       {{end}}
 
+      {{if .Comparison.HasSharedProfile}}
       <div class="capture-foot">
         <span>{{if .Comparison.BenchRows}}Wall-clock time, median of runs · each row is scaled to its own baseline · shorter is better{{else}}Lower is better across all soak metrics · under 5% reads as about the same{{end}}</span>
         <span>Verifications {{.Comparison.RunA.Ref}} {{.Comparison.Checks.PassedA}} of {{.Comparison.Checks.TotalA}} passed · {{.Comparison.RunB.Ref}} {{.Comparison.Checks.PassedB}} of {{.Comparison.Checks.TotalB}} passed</span>
       </div>
+      {{end}}
     </section>
 
+    {{if .Comparison.HasSharedProfile}}
     <section class="sec2" aria-labelledby="steady">
       <h2 id="steady">Steady state</h2>
       <p class="sec2-sub">CPU and memory while replicating a constant write load.</p>
@@ -219,15 +232,16 @@
       </div>
     </section>
     {{end}}
+    {{end}}
   {{end}}
   </main>
 
   <footer class="foot2">
-    <span>Deltas under 5% read as about the same{{if .Comparison.HasPair}} · numbers cover the {{.Comparison.CommonWindowShort}} both runs share{{end}}</span>
+    <span>Deltas under 5% read as about the same{{if and .Comparison.HasPair .Comparison.HasSharedProfile}} · numbers cover the {{.Comparison.CommonWindowShort}} both runs share{{end}}</span>
     {{if .Comparison.CopyMarkdown}}<button type="button" data-copy="{{.Comparison.CopyMarkdown}}">Copy summary as Markdown</button>{{end}}
   </footer>
 </div>
-{{if .Comparison.HasPair}}<div id="chart-data" data-chart="{{jsonCompact .Comparison.ChartData}}" hidden></div>{{end}}
+{{if and .Comparison.HasPair .Comparison.HasSharedProfile}}<div id="chart-data" data-chart="{{jsonCompact .Comparison.ChartData}}" hidden></div>{{end}}
 </body>
 </html>
 {{end}}
