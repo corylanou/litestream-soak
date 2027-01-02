@@ -1330,4 +1330,52 @@ func (d *DB) ListPerfBenchResults(deploymentID int) ([]PerfBenchResult, error) {
 	return out, rows.Err()
 }
 
+// FindWorkerIDForRun returns the most recent worker ID for a source (preferring a matching profile).
+func (d *DB) FindWorkerIDForRun(source, profile string) string {
+	source = strings.TrimSpace(source)
+	profile = strings.TrimSpace(profile)
+	if source == "" {
+		return ""
+	}
+	var id string
+	if profile != "" {
+		if err := d.queryRow(`SELECT id FROM workers WHERE source = ? AND profile_name = ? ORDER BY created_at DESC LIMIT 1`, source, profile).Scan(&id); err == nil && id != "" {
+			return id
+		}
+	}
+	if err := d.queryRow(`SELECT id FROM workers WHERE source = ? ORDER BY created_at DESC LIMIT 1`, source).Scan(&id); err == nil {
+		return id
+	}
+	return ""
+}
+
+// PerfCheckTotals holds summed verification pass/fail/abort counts from perf_buckets.
+type PerfCheckTotals struct {
+	Passed  int
+	Failed  int
+	Aborted int
+}
+
+// ListPerfCheckTotals returns summed verification counts per deployment from perf_buckets.
+func (d *DB) ListPerfCheckTotals() map[int]PerfCheckTotals {
+	out := make(map[int]PerfCheckTotals)
+	rows, err := d.query(`
+		SELECT deployment_id, SUM(checks_passed), SUM(checks_failed), SUM(checks_aborted)
+		FROM perf_buckets
+		GROUP BY deployment_id
+	`)
+	if err != nil {
+		return out
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var depID int
+		var t PerfCheckTotals
+		if err := rows.Scan(&depID, &t.Passed, &t.Failed, &t.Aborted); err == nil {
+			out[depID] = t
+		}
+	}
+	return out
+}
+
 func floatPtr(v float64) *float64 { return &v }

@@ -73,8 +73,8 @@
     <section class="capture" id="compare-capture" aria-labelledby="verdict">
       <div class="verdict-kicker">
         <b>Litestream soak comparison</b>
-        <span><i class="sw sw-a"></i>{{.Comparison.RunA.Ref}} · {{.Comparison.RunA.ShortSHA}}</span>
-        <span><i class="sw sw-b"></i>{{.Comparison.RunB.Ref}} · {{.Comparison.RunB.ShortSHA}}</span>
+        {{if .Comparison.RunA.WorkerURL}}<a class="kicker-link" href="{{.Comparison.RunA.WorkerURL}}"><i class="sw sw-a"></i>{{.Comparison.RunA.Ref}} · {{.Comparison.RunA.ShortSHA}}</a>{{else}}<span><i class="sw sw-a"></i>{{.Comparison.RunA.Ref}} · {{.Comparison.RunA.ShortSHA}}</span>{{end}}
+        {{if .Comparison.RunB.WorkerURL}}<a class="kicker-link" href="{{.Comparison.RunB.WorkerURL}}"><i class="sw sw-b"></i>{{.Comparison.RunB.Ref}} · {{.Comparison.RunB.ShortSHA}}</a>{{else}}<span><i class="sw sw-b"></i>{{.Comparison.RunB.Ref}} · {{.Comparison.RunB.ShortSHA}}</span>{{end}}
       </div>
       <h1 class="verdict" id="verdict">{{.Comparison.Verdict}}</h1>
       {{if not .Comparison.HasSharedProfile}}

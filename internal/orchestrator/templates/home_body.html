@@ -304,6 +304,45 @@
       </div>
     </div>
 
+    {{if .PastRuns}}
+    <details id="past-runs" class="section-details" open>
+      <summary>Past runs ({{len .PastRuns}} recent completed &amp; archived runs)</summary>
+      <div class="details-body">
+        <div class="panel table-panel">
+          <table class="worker-table">
+            <thead>
+              <tr>
+                <th>Run</th>
+                <th>Profile</th>
+                <th>Duration</th>
+                <th>Checks</th>
+                <th>Ended</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {{range .PastRuns}}
+              <tr>
+                <td><span class="worker-name">{{.Ref}}</span><div class="worker-sub"><code class="mono">{{.ShortSHA}}</code> · #{{.DeploymentID}}</div></td>
+                <td data-label="Profile" class="cell-muted">{{if .Fleet}}{{.Fleet}}{{else}}—{{end}}</td>
+                <td data-label="Duration" class="cell-muted">{{.Duration}}</td>
+                <td data-label="Checks">{{if .HasChecks}}<span class="{{if gt .ChecksFailed 0}}status-bad{{else}}signal-ok{{end}}">{{.ChecksPassed}} passed{{if gt .ChecksFailed 0}} · {{.ChecksFailed}} failed{{end}}</span>{{else}}<span class="cell-muted">—</span>{{end}}</td>
+                <td data-label="Ended" class="cell-muted">{{.EndedText}}</td>
+                <td data-label="Actions">
+                  <div class="feed-actions">
+                    {{if .WorkerURL}}<a class="btn btn-sm" href="{{.WorkerURL}}">View worker</a>{{end}}
+                    {{if .CompareURL}}<a class="btn btn-sm btn-primary" href="{{.CompareURL}}">Compare</a>{{end}}
+                  </div>
+                </td>
+              </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </details>
+    {{end}}
+
     <details id="rollout" class="section-details">
       <summary>Latest rollout details</summary>
       <div class="details-body guide-card">

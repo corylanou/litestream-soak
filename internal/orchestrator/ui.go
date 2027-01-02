@@ -42,6 +42,21 @@ type homePageData struct {
 	KPIs                     homeKPIs
 	Hygiene                  homeHygiene
 	ChartData                homeChartData
+	PastRuns                 []homePastRun
+}
+
+type homePastRun struct {
+	DeploymentID int
+	Ref          string
+	ShortSHA     string
+	Fleet        string
+	Duration     string
+	EndedText    string
+	ChecksPassed int
+	ChecksFailed int
+	HasChecks    bool
+	WorkerURL    string
+	CompareURL   string
 }
 
 type homeSummary struct {
@@ -395,7 +410,66 @@ func (a *API) buildHomePageData(r *http.Request) (homePageData, error) {
 		KPIs:                     kpis,
 		Hygiene:                  hygiene,
 		ChartData:                chartData,
+		PastRuns:                 a.buildHomePastRuns(now),
 	}, nil
+}
+
+func (a *API) buildHomePastRuns(now time.Time) []homePastRun {
+	runs, err := a.db.ListPerfRuns(24)
+	if err != nil || len(runs) == 0 {
+		return nil
+	}
+	checkTotals := a.db.ListPerfCheckTotals()
+	var out []homePastRun
+	for _, r := range runs {
+		if r.EndedAt == nil {
+			continue
+		}
+		if len(r.Profiles) == 0 && !strings.HasPrefix(r.LitestreamRef, "v") {
+			continue
+		}
+		dur := perfRunDuration(r, now)
+		if dur < time.Minute && len(r.Profiles) == 0 {
+			continue
+		}
+		ct := checkTotals[r.DeploymentID]
+		item := homePastRun{
+			DeploymentID: r.DeploymentID,
+			Ref:          perfRunDisplayRef(r),
+			ShortSHA:     short8(r.LitestreamSHA),
+			Fleet:        perfRunFleetTag(r.Profiles),
+			Duration:     formatPerfRunDuration(dur),
+			EndedText:    r.EndedAt.UTC().Format("Jan 2"),
+			ChecksPassed: ct.Passed,
+			ChecksFailed: ct.Failed + ct.Aborted,
+			HasChecks:    ct.Passed+ct.Failed+ct.Aborted > 0,
+		}
+		firstProfile := ""
+		if len(r.Profiles) > 0 {
+			firstProfile = r.Profiles[0]
+		}
+		if wid := a.db.FindWorkerIDForRun(r.Source, firstProfile); wid != "" {
+			item.WorkerURL = "/ui/workers/" + url.PathEscape(wid)
+		}
+		// Find nearest comparable run sharing a profile (preferring different SHA).
+		for _, cand := range runs {
+			if cand.DeploymentID == r.DeploymentID || cand.LitestreamSHA == r.LitestreamSHA {
+				continue
+			}
+			shared := sharedProfilesBetween(r, cand)
+			if len(shared) == 0 {
+				continue
+			}
+			aID, bID := orderDefaultPair(r, cand)
+			item.CompareURL = fmt.Sprintf("/ui/compare?a=%d&b=%d&profile=%s", aID, bID, url.QueryEscape(shared[0]))
+			break
+		}
+		out = append(out, item)
+		if len(out) >= 12 {
+			break
+		}
+	}
+	return out
 }
 
 // allWorkerSummariesTerminal reports whether every worker has reached a

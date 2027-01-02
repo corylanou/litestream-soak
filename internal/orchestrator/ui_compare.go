@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,6 +41,7 @@ type perfRunSummary struct {
 	DurationText  string     `json:"duration_text"`
 	StatusLabel   string     `json:"status_label"`
 	CommitURL     string     `json:"commit_url"`
+	WorkerURL     string     `json:"worker_url,omitempty"`
 }
 
 type perfProfileOption struct {
@@ -1403,6 +1405,16 @@ func (a *API) loadPerfComparison(r *http.Request) (perfComparePageData, int, err
 	)
 	if !comp.HasSharedProfile {
 		comp.SuggestedPairs = findSuggestedPairs(runs, *runA, *runB)
+	}
+	if comp.RunA != nil {
+		if wid := a.db.FindWorkerIDForRun(runA.Source, comp.Profile); wid != "" {
+			comp.RunA.WorkerURL = "/ui/workers/" + url.PathEscape(wid)
+		}
+	}
+	if comp.RunB != nil {
+		if wid := a.db.FindWorkerIDForRun(runB.Source, comp.Profile); wid != "" {
+			comp.RunB.WorkerURL = "/ui/workers/" + url.PathEscape(wid)
+		}
 	}
 	data.Comparison = comp
 	return data, http.StatusOK, nil
