@@ -819,24 +819,41 @@ func buildPerfComparison(a, b perfCompareInput, requestedProfile string, meterin
 	}
 
 	// 4 giant headline numbers per v2 spec.
-	restHeadlineA, restHeadlineB := largeRestA, largeRestB
-	restContext := largeDBSizeText + " database"
-	if restHeadlineA == nil || restHeadlineB == nil {
-		if stA.restMed != nil && stB.restMed != nil {
-			restHeadlineA, restHeadlineB = stA.restMed, stB.restMed
-			if stB.dbMax != nil {
-				restContext = fmt.Sprintf("%s · %s", formatMetricUnit(stB.dbMax, "mb"), selected)
-			} else {
-				restContext = selected + " restore p50"
-			}
+	// Prefer the controlled snapshot restore benchmark (no S3/internet jitter) when both runs have it.
+	var restHeadlineA, restHeadlineB *float64
+	var restContext string
+	if srA != nil && srB != nil {
+		restHeadlineA, restHeadlineB = srA, srB
+		restContext = "snapshot restore benchmark"
+	} else if largeRestA != nil && largeRestB != nil {
+		restHeadlineA, restHeadlineB = largeRestA, largeRestB
+		restContext = largeDBSizeText + " database"
+	} else if stA.restMed != nil && stB.restMed != nil {
+		restHeadlineA, restHeadlineB = stA.restMed, stB.restMed
+		if stB.dbMax != nil {
+			restContext = fmt.Sprintf("%s · %s", formatMetricUnit(stB.dbMax, "mb"), selected)
 		} else {
-			restHeadlineA, restHeadlineB = srA, srB
-			restContext = "snapshot restore benchmark"
+			restContext = selected + " restore p50"
 		}
+	} else {
+		restHeadlineA, restHeadlineB = srA, srB
+		restContext = "snapshot restore benchmark"
 	}
 
 	makeHeadline := func(id, label, winName, unit, ctx string, va, vb *float64, useMult bool) CompareHeadline {
 		d := computePerfDelta(va, vb, useMult)
+		if unit == "pct" && va != nil && vb != nil && math.Abs(*vb-*va) < 1.0 {
+			d = perfDeltaView{
+				HasDelta:  true,
+				Pct:       d.Pct,
+				Direction: "flat",
+				Tone:      "tone-flat",
+				Num:       "≈",
+				Word:      "about the same",
+				Text:      "about the same",
+				SRText:    "about the same",
+			}
+		}
 		return CompareHeadline{
 			ID:      id,
 			Label:   label,
